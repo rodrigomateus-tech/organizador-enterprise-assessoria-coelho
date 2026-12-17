@@ -1,0 +1,14 @@
+{
+  "name": "organizador-enterprise-assessoria-coelho",
+  "version": "6.0.0",
+  "description": "Sistema de automação em Google Apps Script para recebimento, organização e protocolização de documentos contábeis.",
+  "private": true,
+  "scripts": {
+    "test": "node tests/codigo.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "author": "Rodrigo Mateus Silva",
+  "license": "MIT"
+}

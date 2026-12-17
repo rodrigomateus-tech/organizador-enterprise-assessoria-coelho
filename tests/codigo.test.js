@@ -1,9 +1,10 @@
 /**
- * Suíte de testes reais de execução para codigo.gs (Organizador Enterprise 5.0).
+ * Suíte de testes reais de execução para codigo.gs (Organizador Enterprise 6.0).
  *
  * Carrega o arquivo codigo.gs integralmente dentro de um contexto V8 (Node vm)
  * com um simulador fiel das APIs do Google Apps Script (DriveApp, SpreadsheetApp,
- * MailApp, FormApp, LockService, Utilities, CacheService, PropertiesService).
+ * MailApp, FormApp, ScriptApp, UrlFetchApp, LockService, Utilities, CacheService,
+ * PropertiesService).
  */
 
 const fs = require("fs");
@@ -38,12 +39,19 @@ function criarAmbienteGAS(opcoes = {}) {
   const cacheStore = new Map();
   const propsStore = new Map(Object.entries(opcoes.scriptProperties || {}));
   const sentEmails = [];
+  const webhookCalls = [];
   const sleepCalls = [];
   const logs = [];
   const errors = [];
+  const triggers = [];
+  const formResponses = [];
+  const formResponsesById = new Map();
 
   const fileGetCounters = new Map();
+  let getFilesByNameCallCount = 0;
   const transientFailures = new Map(Object.entries(opcoes.transientFailures || {}));
+  const transientMoveFailures = new Map(Object.entries(opcoes.transientMoveFailures || {}));
+  let remainingCreateFileFailures = Number(opcoes.failCreateFileTimes || 0);
 
   function criarFolderObj(id, nome, parentId = null) {
     const folder = {
@@ -69,6 +77,7 @@ function criarAmbienteGAS(opcoes = {}) {
         return child;
       },
       getFilesByName: name => {
+        getFilesByNameCallCount++;
         const matches = folder._fileIds
           .map(fid => files.get(fid))
           .filter(f => f && f._name === name);
@@ -76,6 +85,10 @@ function criarAmbienteGAS(opcoes = {}) {
       },
       getFiles: () => criarIterator(folder._fileIds.map(fid => files.get(fid)).filter(Boolean)),
       createFile: blob => {
+        if (remainingCreateFileFailures > 0) {
+          remainingCreateFileFailures--;
+          throw new Error("Erro simulado ao criar arquivo PDF no Drive");
+        }
         const newId = nextId("pdf");
         const content = blob._content || "";
         const f = criarFileObj(newId, blob.getName(), folder._id, content.length, content, blob.getContentType());
@@ -108,6 +121,11 @@ function criarAmbienteGAS(opcoes = {}) {
         return criarIterator(parent ? [parent] : []);
       },
       moveTo: destino => {
+        const remMove = transientMoveFailures.get(file._id) || 0;
+        if (remMove > 0) {
+          transientMoveFailures.set(file._id, remMove - 1);
+          throw new Error(`Erro transitório simulado em moveTo para ${file._id}`);
+        }
         if (file._parentId && folders.has(file._parentId)) {
           const antiga = folders.get(file._parentId);
           antiga._fileIds = antiga._fileIds.filter(fid => fid !== file._id);
@@ -149,17 +167,32 @@ function criarAmbienteGAS(opcoes = {}) {
   function criarSheetObj(nome) {
     const rows = [];
     const styles = {};
+    const richText = {};
+    let conditionalFormatRules = [];
+    let autoResizedRange = null;
     let frozenRows = 0;
 
     return {
       _name: nome,
       _rows: rows,
       _styles: styles,
+      _richText: richText,
+      _getAutoResizedRange: () => autoResizedRange,
+      getConditionalFormatRules: () => conditionalFormatRules,
+      setConditionalFormatRules: rules => {
+        conditionalFormatRules = rules.slice();
+      },
+      autoResizeColumns: (startCol, numCols) => {
+        autoResizedRange = { startCol, numCols };
+      },
       getFrozenRows: () => frozenRows,
       setFrozenRows: n => {
         frozenRows = n;
       },
       getLastRow: () => rows.length,
+      getDataRange: () => ({
+        getValues: () => rows.map(r => r.slice())
+      }),
       appendRow: row => {
         rows.push(row.slice());
       },
@@ -167,9 +200,11 @@ function criarAmbienteGAS(opcoes = {}) {
         const key = `${r}:${c}:${numR}:${numC}`;
         styles[key] = styles[key] || {};
         return {
+          _key: key,
           setFontWeight: v => { styles[key].fontWeight = v; },
           setBackground: v => { styles[key].background = v; },
-          setFontColor: v => { styles[key].fontColor = v; }
+          setFontColor: v => { styles[key].fontColor = v; },
+          setRichTextValue: rt => { richText[`${r}:${c}`] = rt; }
         };
       }
     };
@@ -219,8 +254,14 @@ function criarAmbienteGAS(opcoes = {}) {
       ItemType: {
         TEXT: "TEXT",
         LIST: "LIST",
+        DATE: "DATE",
         FILE_UPLOAD: "FILE_UPLOAD"
-      }
+      },
+      getActiveForm: () => ({
+        getId: () => "form_ativo_1",
+        getResponse: id => formResponsesById.get(id) || null,
+        getResponses: () => formResponses.slice()
+      })
     },
     LockService: {
       getScriptLock: () => ({
@@ -290,11 +331,41 @@ function criarAmbienteGAS(opcoes = {}) {
       openById: id => {
         if (!spreadsheets.has(id)) throw new Error(`Planilha não encontrada: ${id}`);
         return spreadsheets.get(id);
+      },
+      newConditionalFormatRule: () => {
+        const rule = {};
+        const builder = {
+          whenTextEqualTo: v => { rule.textEqualTo = v; return builder; },
+          setBackground: bg => { rule.background = bg; return builder; },
+          setFontColor: fg => { rule.fontColor = fg; return builder; },
+          setRanges: ranges => { rule.ranges = ranges; return builder; },
+          build: () => Object.assign({}, rule)
+        };
+        return builder;
+      },
+      newRichTextValue: () => {
+        const rt = {};
+        const builder = {
+          setText: txt => { rt.text = txt; return builder; },
+          setLinkUrl: url => { rt.linkUrl = url; return builder; },
+          build: () => Object.assign({}, rt)
+        };
+        return builder;
+      }
+    },
+    UrlFetchApp: {
+      fetch: (url, params) => {
+        webhookCalls.push({ url, params });
+        const statusCode = Number(opcoes.webhookStatusCode || 200);
+        return {
+          getResponseCode: () => statusCode,
+          getContentText: () => "ok"
+        };
       }
     },
     MailApp: {
       sendEmail: (...args) => {
-        if (opcoes.failMailFor && args[0] && args[0].to === opcoes.failMailFor) {
+        if (opcoes.failMailFor && args[0] && String(args[0].to || "").includes(opcoes.failMailFor)) {
           throw new Error(`Falha simulada ao enviar e-mail para ${args[0].to}`);
         }
         if (typeof args[0] === "object") {
@@ -303,7 +374,7 @@ function criarAmbienteGAS(opcoes = {}) {
           sentEmails.push({ to: args[0], subject: args[1], body: args[2] });
         }
       },
-      getRemainingDailyQuota: () => 95
+      getRemainingDailyQuota: () => (opcoes.remainingQuota !== undefined ? opcoes.remainingQuota : 95)
     },
     // Propositalmente NÃO definimos GmailApp para garantir que o código não depende mais dele!
     CacheService: {
@@ -316,10 +387,36 @@ function criarAmbienteGAS(opcoes = {}) {
     },
     PropertiesService: {
       getScriptProperties: () => ({
-        getProperties: () => Object.fromEntries(propsStore.entries())
+        getProperties: () => Object.fromEntries(propsStore.entries()),
+        getProperty: key => (propsStore.has(key) ? propsStore.get(key) : null),
+        setProperty: (key, val) => {
+          propsStore.set(key, String(val));
+        }
       })
     }
   };
+
+  if (opcoes.enableScriptApp) {
+    sandbox.ScriptApp = {
+      getProjectTriggers: () => triggers.slice(),
+      newTrigger: handlerName => {
+        const trig = { handlerName, form: null, onSubmit: false };
+        const builder = {
+          forForm: form => { trig.form = form; return builder; },
+          onFormSubmit: () => { trig.onSubmit = true; return builder; },
+          create: () => {
+            const created = {
+              getHandlerFunction: () => trig.handlerName,
+              _meta: trig
+            };
+            triggers.push(created);
+            return created;
+          }
+        };
+        return builder;
+      }
+    };
+  }
 
   vm.createContext(sandbox);
   vm.runInContext(CODIGO_SOURCE, sandbox, { filename: "codigo.gs" });
@@ -338,11 +435,14 @@ function criarAmbienteGAS(opcoes = {}) {
     cacheStore,
     propsStore,
     sentEmails,
+    webhookCalls,
     sleepCalls,
     logs,
     errors,
+    triggers,
     lockState,
     fileGetCounters,
+    getFilesByNameCallCount: () => getFilesByNameCallCount,
     driveRoot,
     formsUploadRoot,
     addUploadedFile: (id, nome, size = 2048, parentId = "forms_uploads") => {
@@ -353,8 +453,9 @@ function criarAmbienteGAS(opcoes = {}) {
       }
       return f;
     },
-    addLogoFile: (id, content = "PNGDATA") => {
-      const f = criarFileObj(id, "logo.png", "drive_root", content.length, content, "image/png");
+    addLogoFile: (id, content = "PNGDATA", sizeOverride = null) => {
+      const size = sizeOverride !== null ? sizeOverride : content.length;
+      const f = criarFileObj(id, "logo.png", "drive_root", size, content, "image/png");
       files.set(id, f);
       return f;
     },
@@ -368,6 +469,14 @@ function criarAmbienteGAS(opcoes = {}) {
       const ss = criarSpreadsheetObj(id, nome);
       spreadsheets.set(id, ss);
       return ss;
+    },
+    registerFormResponse: evento => {
+      const r = evento.response;
+      formResponses.push(r);
+      if (r && typeof r.getId === "function") {
+        formResponsesById.set(r.getId(), r);
+      }
+      return r;
     },
     criarEventoFormulario: ({ responseId = "resp_1", respondentEmail = "", itens = [] }) => ({
       response: {
@@ -1063,6 +1172,445 @@ test("17. EMAIL_DESTINO com placeholder não dispara e-mail para seuemail@domini
   const diag = env.ctx.verificarConfiguracao();
   assert.strictEqual(diag.emailDestinoValido, false);
   assert.ok(diag.avisos.length >= 2);
+});
+
+// ---------------------------------------------------------------------
+// 18. Falha no 1º arquivo sem ID_PASTA_RAIZ usa fallback para próximo arquivo válido
+// ---------------------------------------------------------------------
+test("18. Falha no 1º arquivo sem ID_PASTA_RAIZ não aborta o lote: usa 2º arquivo para obter pasta raiz", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com",
+      DELAY_RETRY_MS: 0
+    }
+  });
+  env.addUploadedFile("f_valido", "balanco.pdf", 2048);
+
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_first_bad",
+      itens: [
+        { titulo: "Empresa", resposta: "Resgate Ltda" },
+        { titulo: "Mês", resposta: "Abril" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["id_quebrado_1", "f_valido"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "PARCIAL");
+  assert.strictEqual(res.qtdArquivos, 1);
+  assert.ok(encontrarSubpasta(env, env.formsUploadRoot, "RESGATE LTDA"));
+});
+
+// ---------------------------------------------------------------------
+// 19. Retry idempotente em moveTo preserva nomeOriginal e evita N+1 em getFilesByName
+// ---------------------------------------------------------------------
+test("19. Retry após setName + falha em moveTo preserva nomeOriginal e colisões usam cache em memória (sem N+1)", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com",
+      MAX_TENTATIVAS_RETRY: 3,
+      DELAY_RETRY_MS: 0
+    },
+    transientMoveFailures: { f_move: 1 } // setName funciona na 1ª, moveTo falha 1x e sucede na 2ª
+  });
+  env.addUploadedFile("f_move", "folha_pagamento.pdf", 4096);
+  env.addUploadedFile("f_dup", "folha_pagamento.pdf", 4096);
+
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_move_retry",
+      itens: [
+        { titulo: "Empresa", resposta: "Precisa Contabil" },
+        { titulo: "Mês", resposta: "Maio" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f_move", "f_dup"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "OK");
+  assert.strictEqual(env.files.get("f_move")._name, "PRECISA CONTABIL - 05 - MAIO - 2026 - folha_pagamento.pdf");
+  assert.strictEqual(env.files.get("f_dup")._name, "PRECISA CONTABIL - 05 - MAIO - 2026 - folha_pagamento (2).pdf");
+  // Nome original no e-mail deve continuar sendo "folha_pagamento.pdf", e não o nome prefixado!
+  assert.ok(env.sentEmails[0].body.includes("1. folha_pagamento.pdf"));
+  assert.ok(!env.sentEmails[0].body.includes("1. PRECISA CONTABIL"));
+  // Como pastaDestino.getFiles() existe, getFilesByName não deve ter sido chamado (zero N+1)
+  assert.strictEqual(env.getFilesByNameCallCount(), 0);
+});
+
+// ---------------------------------------------------------------------
+// 20. Idempotência não marca erro de PDF + persistência via PropertiesService
+// ---------------------------------------------------------------------
+test("20. Falha ao salvar PDF não marca duplicidade; sucesso persiste idempotência mesmo sem CacheService", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com",
+      DELAY_RETRY_MS: 0,
+      MAX_TENTATIVAS_RETRY: 1
+    },
+    failCreateFileTimes: 1 // falha a criação do PDF na 1ª execução
+  });
+  env.addUploadedFile("f1", "darf.pdf", 1024);
+
+  const evento = env.criarEventoFormulario({
+    responseId: "resp_pdf_fail_then_ok",
+    itens: [
+      { titulo: "Empresa", resposta: "Persistente SA" },
+      { titulo: "Mês", resposta: "Junho" },
+      { titulo: "Ano", resposta: "2026" },
+      { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+    ]
+  });
+
+  // 1ª execução falha na criação do PDF
+  const r1 = env.ctx.aoEnviarFormulario(evento);
+  assert.strictEqual(r1.status, "ERRO");
+
+  // 2ª execução com mesmo responseId DEVE ser processada (não marcada como DUPLICADO)
+  const r2 = env.ctx.aoEnviarFormulario(evento);
+  assert.strictEqual(r2.status, "OK");
+
+  // Simula expiração/eviction total do CacheService -> PropertiesService ainda protege contra duplicidade
+  env.cacheStore.clear();
+  const r3 = env.ctx.aoEnviarFormulario(evento);
+  assert.strictEqual(r3.status, "DUPLICADO");
+});
+
+// ---------------------------------------------------------------------
+// 21. Competência com ano (12/2025), datas completas, CNPJ, Observações e MAPA_PERGUNTAS
+// ---------------------------------------------------------------------
+test("21. Extração avançada: Competência com ano, DATE, CNPJ, Observações e MAPA_PERGUNTAS", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com",
+      ID_PLANILHA_LOG: "sheet_adv",
+      MAPA_PERGUNTAS: {
+        EMPRESA: "Identificação do Remetente",
+        OBSERVACOES: "Recado livre"
+      }
+    }
+  });
+  env.addSpreadsheet("sheet_adv");
+  env.addUploadedFile("f1", "sped.txt", 3072);
+
+  // Testa Competência "12/2025" (sem palavra "Ano" no título!) + CNPJ + Recado mapeado
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_adv_1",
+      itens: [
+        { titulo: "Identificação do Remetente", resposta: "Nova Era Ltda" },
+        { titulo: "CNPJ", resposta: "12345678000199" },
+        { titulo: "Competência", resposta: "12/2025" },
+        { titulo: "Recado livre", resposta: "Segue movimento corrigido de dezembro." },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "OK");
+  assert.strictEqual(res.empresa, "NOVA ERA LTDA");
+  assert.strictEqual(res.cnpj, "12.345.678/0001-99");
+  assert.strictEqual(res.mes, "12 - DEZEMBRO");
+  assert.strictEqual(res.ano, "2025", "Deveria extrair o ano 2025 embutido no campo Competência");
+  assert.strictEqual(res.observacoesCliente, "Segue movimento corrigido de dezembro.");
+
+  // CNPJ e Observações devem aparecer no e-mail e no PDF
+  assert.ok(env.sentEmails[0].htmlBody.includes("12.345.678/0001-99"));
+  assert.ok(env.sentEmails[0].htmlBody.includes("Segue movimento corrigido de dezembro."));
+  const pdf = [...env.files.values()].find(f => f._name.startsWith("PROTOCOLO - "));
+  assert.ok(pdf._content.includes("12.345.678/0001-99"));
+  assert.ok(pdf._content.includes("Segue movimento corrigido de dezembro."));
+
+  // Valida datas completas em normalizarMes
+  assert.strictEqual(env.ctx.normalizarMes("2026-04-15", true), "04 - ABRIL");
+  assert.strictEqual(env.ctx.normalizarMes("15/07/2026", true), "07 - JULHO");
+});
+
+// ---------------------------------------------------------------------
+// 22. ScriptProperties sobrescreve booleanos, números, JSON e marca/saudação dinâmicas
+// ---------------------------------------------------------------------
+test("22. ScriptProperties sobrescreve booleanos, números, JSON e personaliza marca e saudação", () => {
+  const env = criarAmbienteGAS({
+    scriptProperties: {
+      EMAIL_DESTINO: "contato@escritoriomodelo.com.br",
+      NOME_REMETENTE: "Escritório Modelo",
+      SAUDACAO_EQUIPE: "Bom dia, time fiscal!",
+      PADRONIZAR_MES_NUMERICO: "false",
+      ANEXAR_PROTOCOLO_NO_EMAIL_CLIENTE: "false",
+      MAX_TENTATIVAS_RETRY: "2",
+      TAMANHO_MAX_NOME_ARQUIVO: "120",
+      MAPA_PERGUNTAS: JSON.stringify({ EMPRESA: "Razão" })
+    }
+  });
+  env.addUploadedFile("f1", "guia.pdf", 1024);
+
+  const cfg = env.ctx.obterConfiguracao();
+  assert.strictEqual(cfg.PADRONIZAR_MES_NUMERICO, false);
+  assert.strictEqual(cfg.ANEXAR_PROTOCOLO_NO_EMAIL_CLIENTE, false);
+  assert.strictEqual(cfg.MAX_TENTATIVAS_RETRY, 2);
+  assert.strictEqual(cfg.TAMANHO_MAX_NOME_ARQUIVO, 120);
+  assert.strictEqual(cfg.MAPA_PERGUNTAS.EMPRESA, "Razão");
+
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_props_all",
+      respondentEmail: "cli@teste.com",
+      itens: [
+        { titulo: "Razão", resposta: "Cliente X" },
+        { titulo: "Mês", resposta: "Abril" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "OK");
+  assert.strictEqual(res.mes, "ABRIL", "PADRONIZAR_MES_NUMERICO=false deveria omitir prefixo numérico");
+  assert.ok(env.sentEmails[0].htmlBody.includes("Bom dia, time fiscal!"));
+  assert.strictEqual(env.sentEmails[1].attachments, undefined);
+  const pdf = [...env.files.values()].find(f => f._name.startsWith("PROTOCOLO - "));
+  assert.ok(pdf._content.includes("ESCRITÓRIO MODELO") || pdf._content.includes("ESCRIT"));
+  assert.ok(!pdf._content.includes("ASSESSORIA COELHO"), "PDF não deve ter marca antiga hardcoded");
+});
+
+// ---------------------------------------------------------------------
+// 23. Múltiplos destinatários + CC + falha isolada no e-mail do escritório
+// ---------------------------------------------------------------------
+test("23. Suporta múltiplos destinatários, CC e isola falha no e-mail do escritório", () => {
+  // Parte A: múltiplos destinatários + CC
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "lucio@coelho.com, fiscal@coelho.com",
+      EMAIL_COPIA: "dp@coelho.com; contabilidade@coelho.com"
+    }
+  });
+  env.addUploadedFile("f1", "doc.pdf", 1024);
+
+  const r1 = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_multi_mail",
+      itens: [
+        { titulo: "Empresa", resposta: "Multi Mail SA" },
+        { titulo: "Mês", resposta: "Julho" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(r1.status, "OK");
+  assert.strictEqual(env.sentEmails[0].to, "lucio@coelho.com, fiscal@coelho.com");
+  assert.strictEqual(env.sentEmails[0].cc, "dp@coelho.com, contabilidade@coelho.com");
+
+  // Parte B: falha no e-mail do escritório NÃO impede confirmação ao cliente nem log
+  const envFailOffice = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "falha@coelho.com",
+      ID_PLANILHA_LOG: "sheet_office_fail"
+    },
+    failMailFor: "falha@coelho.com"
+  });
+  envFailOffice.addSpreadsheet("sheet_office_fail");
+  envFailOffice.addUploadedFile("f2", "doc2.pdf", 1024);
+
+  const r2 = envFailOffice.ctx.aoEnviarFormulario(
+    envFailOffice.criarEventoFormulario({
+      responseId: "resp_office_fail",
+      respondentEmail: "cliente@ok.com",
+      itens: [
+        { titulo: "Empresa", resposta: "Isolada SA" },
+        { titulo: "Mês", resposta: "Julho" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f2"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(r2.status, "PARCIAL");
+  assert.strictEqual(envFailOffice.sentEmails.length, 1, "Cliente ainda deve receber confirmação");
+  assert.strictEqual(envFailOffice.sentEmails[0].to, "cliente@ok.com");
+  assert.strictEqual(envFailOffice.spreadsheets.get("sheet_office_fail").getSheetByName("Registros")._rows[1][8], "PARCIAL");
+});
+
+// ---------------------------------------------------------------------
+// 24. Truncamento de nomes longos, nomes reservados Windows, logo pesada e log de SEM_ARQUIVOS
+// ---------------------------------------------------------------------
+test("24. Trunca nomes longos preservando extensão, protege reservados Windows, bloqueia logo pesada e loga SEM_ARQUIVOS", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com",
+      ID_LOGO: "logo_grande",
+      TAMANHO_MAX_LOGO_BYTES: 100,
+      TAMANHO_MAX_NOME_ARQUIVO: 90,
+      ID_PLANILHA_LOG: "sheet_limits"
+    }
+  });
+  env.addSpreadsheet("sheet_limits");
+  env.addLogoFile("logo_grande", "X".repeat(250), 250);
+  env.addUploadedFile("f_long", "relatorio_financeiro_consolidado_muito_extenso_com_varios_detalhes_fiscais_2026.xlsx", 2048);
+
+  // Proteção contra nomes reservados do Windows
+  assert.strictEqual(env.ctx.sanitizarNomeArquivo("CON"), "_CON");
+  assert.strictEqual(env.ctx.sanitizarNomeArquivo("aux.txt"), "_aux.txt");
+
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_long_name",
+      itens: [
+        { titulo: "Empresa", resposta: "Empresa Com Nome Muito Comprido Ltda" },
+        { titulo: "Mês", resposta: "Agosto" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f_long"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "OK");
+  const arq = env.files.get("f_long");
+  assert.ok(arq._name.length <= 90, `Nome deveria ter <= 90 chars (teve ${arq._name.length})`);
+  assert.ok(arq._name.endsWith(".xlsx"), "Extensão .xlsx deveria ser preservada no truncamento");
+
+  // Logo acima do limite deve usar fallback textual (sem tag <img>)
+  const pdf = [...env.files.values()].find(f => f._name.startsWith("PROTOCOLO - "));
+  assert.ok(!pdf._content.includes("<img "), "Logo acima do limite não deveria ser embutida");
+
+  // Envio sem arquivos com planilha configurada deve registrar linha SEM_ARQUIVOS
+  const resVazio = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_sem_arq_log",
+      itens: [
+        { titulo: "Empresa", resposta: "Esquecida Ltda" },
+        { titulo: "Mês", resposta: "Agosto" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: [] }
+      ]
+    })
+  );
+  assert.strictEqual(resVazio.status, "SEM_ARQUIVOS");
+  const rows = env.spreadsheets.get("sheet_limits").getSheetByName("Registros")._rows;
+  assert.strictEqual(rows[2][8], "SEM_ARQUIVOS");
+});
+
+// ---------------------------------------------------------------------
+// 25. instalarTrigger() idempotente + verificarConfiguracao() com ScriptApp e cota baixa
+// ---------------------------------------------------------------------
+test("25. instalarTrigger() é idempotente e verificarConfiguracao() detecta trigger ausente e cota baixa", () => {
+  const env = criarAmbienteGAS({
+    enableScriptApp: true,
+    remainingQuota: 5,
+    configOverrides: {
+      EMAIL_DESTINO: "equipe@coelho.com"
+    }
+  });
+
+  const diagAntes = env.ctx.verificarConfiguracao();
+  assert.strictEqual(diagAntes.triggerInstalado, false);
+  assert.ok(diagAntes.avisos.some(a => a.includes("Gatilho")));
+  assert.ok(diagAntes.avisos.some(a => a.includes("Cota diária")));
+
+  const t1 = env.ctx.instalarTrigger();
+  const t2 = env.ctx.instalarTrigger();
+
+  assert.strictEqual(t1.criado, true);
+  assert.strictEqual(t2.criado, false);
+  assert.strictEqual(t2.jaExistia, true);
+  assert.strictEqual(env.triggers.length, 1);
+
+  const diagDepois = env.ctx.verificarConfiguracao();
+  assert.strictEqual(diagDepois.triggerInstalado, true);
+});
+
+// ---------------------------------------------------------------------
+// 26. reprocessarRespostaPorId() e reprocessarUltimaResposta()
+// ---------------------------------------------------------------------
+test("26. Reprocessamento manual ignora idempotência e executa resposta selecionada", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: { EMAIL_DESTINO: "equipe@coelho.com" }
+  });
+  env.addUploadedFile("f1", "reproc.pdf", 1024);
+
+  const evento = env.criarEventoFormulario({
+    responseId: "resp_reproc_42",
+    itens: [
+      { titulo: "Empresa", resposta: "Reprocessa Ltda" },
+      { titulo: "Mês", resposta: "Setembro" },
+      { titulo: "Ano", resposta: "2026" },
+      { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+    ]
+  });
+  env.registerFormResponse(evento);
+
+  // Processamento normal + tentativa duplicada bloqueada
+  const r1 = env.ctx.aoEnviarFormulario(evento);
+  const rDup = env.ctx.aoEnviarFormulario(evento);
+  assert.strictEqual(r1.status, "OK");
+  assert.strictEqual(rDup.status, "DUPLICADO");
+
+  // Reprocessamento manual por ID e por última resposta devem funcionar
+  const rManual = env.ctx.reprocessarRespostaPorId("resp_reproc_42");
+  assert.strictEqual(rManual.status, "OK");
+  const rUltima = env.ctx.reprocessarUltimaResposta();
+  assert.strictEqual(rUltima.status, "OK");
+});
+
+// ---------------------------------------------------------------------
+// 27. Relatório de Pendências + Webhook HTTPS + Formatação condicional e RichText na planilha
+// ---------------------------------------------------------------------
+test("27. Relatório de pendências cruza Clientes x Registros, dispara Webhook e estiliza planilha", () => {
+  const env = criarAmbienteGAS({
+    configOverrides: {
+      EMAIL_DESTINO: "gestor@coelho.com",
+      ID_PLANILHA_LOG: "sheet_full",
+      WEBHOOK_URL: "https://chat.googleapis.com/v1/spaces/AAA/messages?key=123"
+    }
+  });
+
+  const ss = env.addSpreadsheet("sheet_full", "Painel Geral");
+  const abaClientes = ss.insertSheet("Clientes");
+  abaClientes.appendRow(["Empresa", "E-mail", "Ativo"]);
+  abaClientes.appendRow(["Alpha Comércio", "alpha@cli.com", "SIM"]);
+  abaClientes.appendRow(["Beta Indústria", "beta@cli.com", "SIM"]);
+  abaClientes.appendRow(["Gama Inativa", "gama@cli.com", "NAO"]);
+
+  env.addUploadedFile("f1", "extrato.pdf", 2048);
+
+  const res = env.ctx.aoEnviarFormulario(
+    env.criarEventoFormulario({
+      responseId: "resp_webhook_sheet",
+      itens: [
+        { titulo: "Empresa", resposta: "Alpha Comércio" },
+        { titulo: "Mês", resposta: "Outubro" },
+        { titulo: "Ano", resposta: "2026" },
+        { titulo: "Upload", tipo: "FILE_UPLOAD", resposta: ["f1"] }
+      ]
+    })
+  );
+
+  assert.strictEqual(res.status, "OK");
+  assert.strictEqual(env.webhookCalls.length, 1);
+  assert.strictEqual(env.webhookCalls[0].url, "https://chat.googleapis.com/v1/spaces/AAA/messages?key=123");
+  assert.ok(JSON.parse(env.webhookCalls[0].params.payload).text.includes("ALPHA COMERCIO"));
+
+  // Verifica formatação condicional e RichText links aplicados na aba Registros
+  const abaLog = ss.getSheetByName("Registros");
+  assert.strictEqual(abaLog.getConditionalFormatRules().length, 4);
+  assert.strictEqual(abaLog._richText["2:10"].text, "Abrir Pasta");
+  assert.strictEqual(abaLog._richText["2:10"].linkUrl, res.linkPasta);
+  assert.strictEqual(abaLog._richText["2:11"].text, "Abrir Protocolo");
+  assert.strictEqual(abaLog._richText["2:11"].linkUrl, res.linkProtocolo);
+
+  // Gera relatório de pendências para 10/2026 -> Alpha entregue, Beta pendente, Gama ignorada (inativa)
+  const rel = env.ctx.enviarRelatorioPendencias("Outubro", "2026");
+  assert.strictEqual(rel.competencia, "10 - OUTUBRO/2026");
+  assert.strictEqual(rel.totalClientes, 2);
+  assert.deepStrictEqual(Array.from(rel.entregues), ["Alpha Comércio"]);
+  assert.deepStrictEqual(Array.from(rel.pendentes), ["Beta Indústria"]);
+
+  const ultimoEmail = env.sentEmails[env.sentEmails.length - 1];
+  assert.ok(ultimoEmail.subject.includes("1 pendente(s)"));
+  assert.ok(ultimoEmail.htmlBody.includes("Beta Indústria"));
 });
 
 // =====================================================================

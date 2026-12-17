@@ -1,23 +1,22 @@
 /**
- * ORGANIZADOR ENTERPRISE 5.0 - ASSESSORIA COELHO
+ * ORGANIZADOR ENTERPRISE 6.0 - ASSESSORIA COELHO
  * Desenvolvimento Técnico: Rodrigo Mateus Silva
  *
- * MELHORIAS DESTA VERSÃO (5.0):
- * - Idempotência contra disparos duplicados do gatilho (CacheService por responseId)
- * - Suporte a múltiplos campos FILE_UPLOAD sem sobrescrever arquivos
- * - Leitura inteligente de e-mail (campo do formulário + coleta nativa do Google Forms)
- * - Correspondência segura de perguntas (evita falsos positivos como "PLANO" -> "ANO")
- * - Padronização cronológica de meses (ex.: "04 - ABRIL") e validação de ano
- * - Sanitização de caracteres inválidos em nomes de pastas/arquivos e resolução de duplicatas
- * - Número único de protocolo em cada envio (evita sobrescrita/ambiguidade no mesmo mês)
- * - Proteção contra HTML Injection (XSS) no PDF/e-mails e Formula Injection na planilha
- * - E-mails em HTML corporativo + texto simples, com anexo do PDF de protocolo para o cliente
- * - Uso unificado de MailApp (menor escopo OAuth, removendo dependência de GmailApp)
- * - Retry com backoff exponencial em operações do Drive e isolamento de falhas parciais
- * - Cache da logo em Base64 + fallback visual elegante quando a logo não está configurada
- * - Registro completo de status (OK, PARCIAL, ERRO) com cabeçalho formatado na planilha
- * - Suporte opcional a ScriptProperties (sobrescreve CONFIG sem expor IDs no código)
- * - Função utilitária verificarConfiguracao() para diagnóstico rápido no editor
+ * PRINCIPAIS RECURSOS (v6.0):
+ * - Idempotência em duas camadas (CacheService + histórico persistente em PropertiesService)
+ *   marcada somente após criação do protocolo PDF (evita falsos duplicados em erro fatal)
+ * - Resolução resiliente da pasta raiz (fallback para o próximo arquivo acessível do lote)
+ * - Retry idempotente com backoff exponencial no Drive (pastas, arquivos, PDF) e no Sheets
+ * - Prevenção de colisões em O(1) em memória (elimina consultas N+1 no Drive) + truncamento seguro
+ * - Extração inteligente com suporte a MAPA_PERGUNTAS, CNPJ, Observações, Competência com ano
+ *   (ex.: "12/2025") e campos de data completa (YYYY-MM-DD / DD/MM/YYYY)
+ * - Suporte a múltiplos destinatários (vírgula) e CC, saudação/marca 100% configuráveis
+ * - Validação de tamanho máximo da logo antes do Base64 + cache automático
+ * - Registro de envios SEM_ARQUIVOS, formatação condicional e links clicáveis (RichText) na planilha
+ * - Notificação opcional via Webhook (Google Chat / Slack / Teams)
+ * - Utilitários operacionais: instalarTrigger(), reprocessarRespostaPorId(),
+ *   reprocessarUltimaResposta(), enviarRelatorioPendencias() e verificarConfiguracao()
+ * - Override completo via ScriptProperties (texto, booleanos, números e JSON)
  */
 
 
@@ -26,14 +25,20 @@
 //  (Opcional: qualquer chave pode ser sobrescrita via ScriptProperties)
 // =====================================================================
 const CONFIG = {
-  // E-mail do escritório que recebe a notificação de cada envio
+  // E-mail(s) do escritório que recebem a notificação (aceita múltiplos separados por vírgula)
   EMAIL_DESTINO: "seuemail@dominio.com",
 
-  // E-mail para alertas de erro (se vazio, usa EMAIL_DESTINO)
+  // E-mail(s) em cópia (CC) na notificação do escritório (opcional, separados por vírgula)
+  EMAIL_COPIA: "",
+
+  // E-mail(s) para alertas de erro (se vazio, usa EMAIL_DESTINO; aceita vírgula)
   EMAIL_ALERTA_ERRO: "",
 
-  // Nome exibido como remetente nos e-mails enviados
+  // Nome exibido como remetente nos e-mails e no cabeçalho/rodapé do protocolo PDF
   NOME_REMETENTE: "Assessoria Coelho",
+
+  // Saudação exibida no e-mail interno enviado para a equipe do escritório
+  SAUDACAO_EQUIPE: "Olá, Lúcio e equipe.",
 
   // E-mail de resposta (reply-to) exibido ao cliente (opcional)
   EMAIL_RESPOSTA: "",
@@ -41,14 +46,20 @@ const CONFIG = {
   // ID da imagem da logo no Google Drive (opcional; se ausente, usa cabeçalho em texto)
   ID_LOGO: "COLOQUE_O_ID_DA_LOGO_AQUI",
 
-  // ID da pasta raiz no Drive (opcional; se vazio, usa a pasta pai do arquivo enviado)
+  // Tamanho máximo permitido para a imagem da logo em bytes (padrão: 500 KB)
+  TAMANHO_MAX_LOGO_BYTES: 512000,
+
+  // ID da pasta raiz no Drive (opcional; se vazio, usa a pasta pai do primeiro arquivo acessível)
   ID_PASTA_RAIZ: "",
 
   // ID da planilha que servirá de log/painel de envios (opcional)
   ID_PLANILHA_LOG: "COLOQUE_O_ID_DA_PLANILHA_DE_LOG_AQUI",
 
-  // Nome da aba dentro da planilha de log
+  // Nome da aba de registros dentro da planilha de log
   NOME_ABA_LOG: "Registros",
+
+  // Nome da aba de cadastro de clientes usada pelo relatório periódico de pendências
+  NOME_ABA_CLIENTES: "Clientes",
 
   // Fuso horário usado nas datas e protocolos
   FUSO_HORARIO: "America/Sao_Paulo",
@@ -59,21 +70,45 @@ const CONFIG = {
   // Envia o PDF do protocolo em anexo no e-mail de confirmação para o cliente
   ANEXAR_PROTOCOLO_NO_EMAIL_CLIENTE: true,
 
+  // Registra na planilha de log envios recebidos sem arquivos anexados (status SEM_ARQUIVOS)
+  REGISTRAR_ENVIO_SEM_ARQUIVOS: true,
+
+  // Aplica links clicáveis (RichText) nas colunas de URL da planilha de log
+  USAR_HYPERLINK_PLANILHA: true,
+
+  // Comprimento máximo seguro para nomes de arquivos renomeados (compatível com Windows/ZIP)
+  TAMANHO_MAX_NOME_ARQUIVO: 180,
+
+  // URL de Webhook HTTPS opcional (Google Chat, Slack, Teams, Make, etc.)
+  WEBHOOK_URL: "",
+
+  // Mapeamento explícito opcional de perguntas do formulário por título exato
+  // Ex.: { EMPRESA: "Razão Social", CNPJ: "CNPJ", MES: "Competência", ANO: "Ano", EMAIL: "E-mail", OBSERVACOES: "Observações" }
+  MAPA_PERGUNTAS: {},
+
   // Tempo máximo (ms) aguardando o LockService em envios simultâneos
   TIMEOUT_LOCK_MS: 30000,
 
-  // Quantidade de tentativas e atraso base (ms) em falhas transitórias do Drive
+  // Quantidade de tentativas e atraso base (ms) em falhas transitórias do Drive/Sheets
   MAX_TENTATIVAS_RETRY: 3,
   DELAY_RETRY_MS: 500,
 
-  // Permite sobrescrever configurações sensíveis via PropertiesService.getScriptProperties()
-  USAR_SCRIPT_PROPERTIES: true
+  // Permite sobrescrever configurações via PropertiesService.getScriptProperties()
+  USAR_SCRIPT_PROPERTIES: true,
+
+  // Persiste histórico recente de responseIds em PropertiesService além do CacheService (6h)
+  IDEMPOTENCIA_PERSISTENTE: true
 };
 
 const PLACEHOLDERS_NAO_CONFIGURADOS = [
   "COLOQUE_",
   "SEUEMAIL@DOMINIO.COM"
 ];
+
+const NOMES_RESERVADOS_WINDOWS = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
+const CHAVE_PROPRIEDADE_IDEMPOTENCIA = "PROC_IDS_HIST_V1";
+const MAX_ITENS_IDEMPOTENCIA_PERSISTENTE = 150;
+const TTL_IDEMPOTENCIA_PERSISTENTE_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
 
 const MAPA_MESES = [
   { num: "01", nome: "JANEIRO", abrev: "JAN" },
@@ -95,15 +130,22 @@ const MAPA_MESES = [
 //  FUNÇÃO PRINCIPAL (acionada pelo gatilho "ao enviar formulário")
 // =====================================================================
 function aoEnviarFormulario(e) {
+  return processarEventoFormulario(e, {});
+}
+
+function processarEventoFormulario(e, opcoes) {
+  const opts = opcoes || {};
   const cfg = obterConfiguracao();
   const lock = LockService.getScriptLock();
   let lockAdquirido = false;
 
+  const anoAtual = Utilities.formatDate(new Date(), cfg.FUSO_HORARIO, "yyyy");
   const contextoErro = {
     protocoloId: "",
     empresa: "EMPRESA_DESCONHECIDA",
+    cnpj: "",
     mes: "MES_NAO_INFORMADO",
-    ano: String(new Date().getFullYear()),
+    ano: anoAtual,
     emailCliente: "",
     qtdArquivos: 0
   };
@@ -126,20 +168,44 @@ function aoEnviarFormulario(e) {
     // Extrai e valida todos os campos do formulário
     const dados = extrairDadosFormulario(e, cfg);
     contextoErro.empresa = dados.nomeEmpresa;
+    contextoErro.cnpj = dados.cnpj;
     contextoErro.mes = dados.mesReferencia;
     contextoErro.ano = dados.anoReferencia;
     contextoErro.emailCliente = dados.emailCliente;
 
     // Evita reprocessamento caso o Google Forms dispare o gatilho em duplicidade
-    if (dados.responseId && jaProcessado(dados.responseId)) {
+    if (!opts.ignorarIdempotencia && dados.responseId && jaProcessado(dados.responseId, cfg)) {
       console.log(`Envio duplicado ignorado (responseId: ${dados.responseId}).`);
       return { status: "DUPLICADO", responseId: dados.responseId };
     }
 
-    // Se não veio arquivo, encerra sem erro
+    // Se não veio arquivo, encerra sem criar pastas nem disparar e-mails (mas opcionalmente registra no log)
     if (dados.idsArquivos.length === 0) {
-      console.log("Envio sem arquivos anexados. Nenhum processamento necessário.");
-      return { status: "SEM_ARQUIVOS" };
+      console.log("Envio sem arquivos anexados. Nenhum processamento de Drive necessário.");
+      if (cfg.REGISTRAR_ENVIO_SEM_ARQUIVOS) {
+        registrarLog(
+          {
+            protocoloId: "N/A",
+            empresa: dados.nomeEmpresa,
+            mes: dados.mesReferencia,
+            ano: dados.anoReferencia,
+            emailCliente: dados.emailCliente,
+            qtdArquivos: 0,
+            tamanhoTotal: "0 B",
+            status: "SEM_ARQUIVOS",
+            linkPasta: "",
+            linkProtocolo: "",
+            observacoes: "Envio recebido sem arquivos anexados"
+          },
+          cfg
+        );
+      }
+      return {
+        status: "SEM_ARQUIVOS",
+        empresa: dados.nomeEmpresa,
+        mes: dados.mesReferencia,
+        ano: dados.anoReferencia
+      };
     }
 
     const agora = new Date();
@@ -147,13 +213,13 @@ function aoEnviarFormulario(e) {
     const protocoloId = gerarNumeroProtocolo(agora, cfg.FUSO_HORARIO);
     contextoErro.protocoloId = protocoloId;
 
-    // ---- Cria/obtém estrutura de pastas: Raiz / Empresa / Ano / Mês ----
-    const pastaRaizDocs = obterPastaRaiz(dados.idsArquivos[0], cfg);
-    const pastaEmpresa = getOrCreateFolder(pastaRaizDocs, dados.nomeEmpresa);
-    const pastaAno = getOrCreateFolder(pastaEmpresa, dados.anoReferencia);
-    const pastaMes = getOrCreateFolder(pastaAno, dados.mesReferencia);
+    // ---- Cria/obtém estrutura de pastas com retry: Raiz / Empresa / Ano / Mês ----
+    const pastaRaizDocs = obterPastaRaiz(dados.idsArquivos, cfg);
+    const pastaEmpresa = executarComRetry(() => getOrCreateFolder(pastaRaizDocs, dados.nomeEmpresa), cfg);
+    const pastaAno = executarComRetry(() => getOrCreateFolder(pastaEmpresa, dados.anoReferencia), cfg);
+    const pastaMes = executarComRetry(() => getOrCreateFolder(pastaAno, dados.mesReferencia), cfg);
 
-    // ---- Renomeia e move cada arquivo com retry e isolamento de falha ----
+    // ---- Renomeia e move cada arquivo com retry idempotente e isolamento de falha ----
     const resultadoArquivos = processarArquivos(
       dados.idsArquivos,
       dados.nomeEmpresa,
@@ -172,11 +238,6 @@ function aoEnviarFormulario(e) {
       throw new Error(`Nenhum arquivo pôde ser processado. Detalhes: ${resumoFalhas}`);
     }
 
-    // Marca como processado assim que os arquivos foram movidos com sucesso
-    if (dados.responseId) {
-      marcarComoProcessado(dados.responseId);
-    }
-
     const tamanhoTotalBytes = arquivosProcessados.reduce((acc, arq) => acc + arq.tamanhoBytes, 0);
     const tamanhoTotalFormatado = formatarTamanhoArquivo(tamanhoTotalBytes);
 
@@ -185,10 +246,12 @@ function aoEnviarFormulario(e) {
       {
         protocoloId: protocoloId,
         empresa: dados.nomeEmpresa,
+        cnpj: dados.cnpj,
         mes: dados.mesReferencia,
         ano: dados.anoReferencia,
         dataHora: dataHora,
         emailCliente: dados.emailCliente,
+        observacoesCliente: dados.observacoesCliente,
         arquivos: arquivosProcessados,
         tamanhoTotalFormatado: tamanhoTotalFormatado,
         falhasArquivos: falhasArquivos
@@ -196,6 +259,11 @@ function aoEnviarFormulario(e) {
       pastaMes,
       cfg
     );
+
+    // Marca como processado somente após arquivos movidos E protocolo PDF salvo com sucesso
+    if (dados.responseId) {
+      marcarComoProcessado(dados.responseId, cfg);
+    }
 
     const observacoes = [];
     if (falhasArquivos.length > 0) {
@@ -208,12 +276,15 @@ function aoEnviarFormulario(e) {
       enviarEmailNotificacao(
         {
           destinatario: cfg.EMAIL_DESTINO,
+          copia: cfg.EMAIL_COPIA,
           protocoloId: protocoloId,
           empresa: dados.nomeEmpresa,
+          cnpj: dados.cnpj,
           mes: dados.mesReferencia,
           ano: dados.anoReferencia,
           dataHora: dataHora,
           emailCliente: dados.emailCliente,
+          observacoesCliente: dados.observacoesCliente,
           arquivos: arquivosProcessados,
           tamanhoTotalFormatado: tamanhoTotalFormatado,
           linkProtocolo: protocolo.url,
@@ -236,6 +307,7 @@ function aoEnviarFormulario(e) {
               emailCliente: dados.emailCliente,
               protocoloId: protocoloId,
               empresa: dados.nomeEmpresa,
+              cnpj: dados.cnpj,
               mes: dados.mesReferencia,
               ano: dados.anoReferencia,
               dataHora: dataHora,
@@ -254,10 +326,43 @@ function aoEnviarFormulario(e) {
       }
     }
 
+    // ---- Notificação opcional via Webhook (Google Chat / Slack / Teams) ----
+    if (estaConfigurado(cfg.WEBHOOK_URL)) {
+      try {
+        enviarNotificacaoWebhook(
+          {
+            protocoloId: protocoloId,
+            empresa: dados.nomeEmpresa,
+            cnpj: dados.cnpj,
+            mes: dados.mesReferencia,
+            ano: dados.anoReferencia,
+            dataHora: dataHora,
+            qtdArquivos: arquivosProcessados.length,
+            tamanhoTotalFormatado: tamanhoTotalFormatado,
+            status: observacoes.length === 0 ? "OK" : "PARCIAL",
+            linkPasta: linkPastaMes,
+            linkProtocolo: protocolo.url,
+            observacoesCliente: dados.observacoesCliente
+          },
+          cfg
+        );
+      } catch (erroWebhook) {
+        console.error("Falha ao enviar notificação via webhook: " + erroWebhook.toString());
+        observacoes.push("Erro webhook: " + erroWebhook.message);
+      }
+    }
+
     const statusFinal = observacoes.length === 0 ? "OK" : "PARCIAL";
+    const observacoesPlanilha = observacoes.slice();
+    if (dados.cnpj) {
+      observacoesPlanilha.push(`CNPJ: ${dados.cnpj}`);
+    }
+    if (dados.observacoesCliente) {
+      observacoesPlanilha.push(`Obs. cliente: ${dados.observacoesCliente}`);
+    }
 
     // ---- Registra no painel/log ----
-    registrarLog(
+    const logOk = registrarLog(
       {
         protocoloId: protocoloId,
         empresa: dados.nomeEmpresa,
@@ -269,17 +374,23 @@ function aoEnviarFormulario(e) {
         status: statusFinal,
         linkPasta: linkPastaMes,
         linkProtocolo: protocolo.url,
-        observacoes: observacoes.join(" | ")
+        observacoes: observacoesPlanilha.join(" | ")
       },
       cfg
     );
+
+    if (!logOk && estaConfigurado(cfg.ID_PLANILHA_LOG)) {
+      observacoes.push("Falha ao gravar na planilha de log");
+    }
 
     return {
       status: statusFinal,
       protocoloId: protocoloId,
       empresa: dados.nomeEmpresa,
+      cnpj: dados.cnpj,
       mes: dados.mesReferencia,
       ano: dados.anoReferencia,
+      observacoesCliente: dados.observacoesCliente,
       qtdArquivos: arquivosProcessados.length,
       linkPasta: linkPastaMes,
       linkProtocolo: protocolo.url,
@@ -331,11 +442,27 @@ function extrairDadosFormulario(e, cfg) {
   const responseId = (typeof e.response.getId === "function") ? String(e.response.getId() || "") : "";
 
   let nomeEmpresa = "EMPRESA_DESCONHECIDA";
+  let cnpj = "";
   let mesReferencia = "MES_NAO_INFORMADO";
-  let anoReferencia = String(new Date().getFullYear());
+  let anoReferencia = Utilities.formatDate(new Date(), cfg.FUSO_HORARIO, "yyyy");
+  let anoExplicitamenteDefinido = false;
   let emailCliente = "";
+  let observacoesCliente = "";
   const idsArquivos = [];
   const idsVistos = {};
+
+  // Normaliza mapa explícito de perguntas, se configurado
+  const mapaRaw = (cfg && cfg.MAPA_PERGUNTAS && typeof cfg.MAPA_PERGUNTAS === "object")
+    ? cfg.MAPA_PERGUNTAS
+    : {};
+  const mapaNorm = {
+    EMPRESA: mapaRaw.EMPRESA ? normalizar(mapaRaw.EMPRESA) : "",
+    CNPJ: mapaRaw.CNPJ ? normalizar(mapaRaw.CNPJ) : "",
+    MES: mapaRaw.MES ? normalizar(mapaRaw.MES) : "",
+    ANO: mapaRaw.ANO ? normalizar(mapaRaw.ANO) : "",
+    EMAIL: mapaRaw.EMAIL ? normalizar(mapaRaw.EMAIL) : "",
+    OBSERVACOES: mapaRaw.OBSERVACOES ? normalizar(mapaRaw.OBSERVACOES) : ""
+  };
 
   // Captura e-mail coletado nativamente pelo Google Forms (se habilitado)
   if (typeof e.response.getRespondentEmail === "function") {
@@ -375,14 +502,63 @@ function extrairDadosFormulario(e, cfg) {
 
     const tituloNorm = normalizar(item.getTitle());
 
-    // 2. E-mail do cliente (verificado antes de "empresa" para não confundir "E-mail da Empresa")
+    // 2. Correspondência explícita via MAPA_PERGUNTAS (prioridade máxima)
+    if (mapaNorm.EMAIL && tituloNorm === mapaNorm.EMAIL) {
+      emailCliente = valorTexto.toLowerCase();
+      return;
+    }
+    if (mapaNorm.CNPJ && tituloNorm === mapaNorm.CNPJ) {
+      cnpj = formatarCnpj(valorTexto);
+      return;
+    }
+    if (mapaNorm.EMPRESA && tituloNorm === mapaNorm.EMPRESA) {
+      const empresaMapeada = sanitizarNomeArquivo(normalizar(valorTexto));
+      if (empresaMapeada) nomeEmpresa = empresaMapeada;
+      return;
+    }
+    if (mapaNorm.OBSERVACOES && tituloNorm === mapaNorm.OBSERVACOES) {
+      observacoesCliente = limparObservacao(valorTexto);
+      return;
+    }
+    if (
+      (mapaNorm.MES && tituloNorm === mapaNorm.MES) ||
+      (mapaNorm.ANO && tituloNorm === mapaNorm.ANO)
+    ) {
+      if (mapaNorm.MES && tituloNorm === mapaNorm.MES) {
+        const mesLimpo = normalizarMes(valorTexto, cfg.PADRONIZAR_MES_NUMERICO);
+        if (mesLimpo) mesReferencia = mesLimpo;
+        if (!anoExplicitamenteDefinido) {
+          const anoEmbutido = extrairAnoExplicito(valorTexto);
+          if (anoEmbutido) anoReferencia = anoEmbutido;
+        }
+      }
+      if (mapaNorm.ANO && tituloNorm === mapaNorm.ANO) {
+        const anoLimpo = normalizarAno(valorTexto);
+        if (anoLimpo) {
+          anoReferencia = anoLimpo;
+          anoExplicitamenteDefinido = true;
+        }
+      }
+      return;
+    }
+
+    // 3. E-mail do cliente (verificado antes de "empresa" para não confundir "E-mail da Empresa")
     if (/\bE-?MAIL\b/.test(tituloNorm)) {
       emailCliente = valorTexto.toLowerCase();
       return;
     }
 
-    // 3. Mês e/ou Ano de referência (suporta campos separados ou combinados como "Mês/Ano")
-    const ehCampoMes = /\bMES\b/.test(tituloNorm) || /\bCOMPETENCIA\b/.test(tituloNorm);
+    // 4. CNPJ (verificado antes de "empresa" para não confundir "CNPJ da Empresa")
+    if (/\bCNPJ\b/.test(tituloNorm) || /\bCPF\s*\/?\s*CNPJ\b/.test(tituloNorm)) {
+      cnpj = formatarCnpj(valorTexto);
+      return;
+    }
+
+    // 5. Mês e/ou Ano de referência (suporta separados, combinados "Mês/Ano", "Competência: 12/2025" e DATE)
+    const ehCampoMes =
+      /\bMES\b/.test(tituloNorm) ||
+      /\bCOMPETENCIA\b/.test(tituloNorm) ||
+      /\bPERIODO\b/.test(tituloNorm);
     const ehCampoAno = /\bANO\b/.test(tituloNorm);
 
     if (ehCampoMes || ehCampoAno) {
@@ -391,37 +567,61 @@ function extrairDadosFormulario(e, cfg) {
         if (mesLimpo) {
           mesReferencia = mesLimpo;
         }
+        // Se o valor de Competência/Mês trouxer ano explícito (ex.: "12/2025", "2025-12-01"), aproveita-o
+        if (!ehCampoAno && !anoExplicitamenteDefinido) {
+          const anoEmbutido = extrairAnoExplicito(valorTexto);
+          if (anoEmbutido) {
+            anoReferencia = anoEmbutido;
+          }
+        }
       }
       if (ehCampoAno) {
         const anoLimpo = normalizarAno(valorTexto);
         if (anoLimpo) {
           anoReferencia = anoLimpo;
+          anoExplicitamenteDefinido = true;
         }
       }
       return;
     }
 
-    // 4. Nome da empresa (evita falsos positivos como "CNPJ da empresa" ou "Telefone da empresa")
+    // 6. Nome da empresa (evita falsos positivos como "Telefone da empresa" ou "Plano de Contas")
     if (
       tituloNorm.includes("NOME DA SUA EMPRESA") ||
       tituloNorm.includes("NOME DA EMPRESA") ||
       tituloNorm.includes("RAZAO SOCIAL") ||
       tituloNorm.includes("NOME FANTASIA") ||
-      /^EMPRESA\b/.test(tituloNorm)
+      tituloNorm.includes("IDENTIFICACAO DA EMPRESA") ||
+      /^EMPRESA\b/.test(tituloNorm) ||
+      /^SUA EMPRESA\b/.test(tituloNorm) ||
+      /^CLIENTE\b/.test(tituloNorm)
     ) {
       const empresaNormalizada = sanitizarNomeArquivo(normalizar(valorTexto));
       if (empresaNormalizada) {
         nomeEmpresa = empresaNormalizada;
       }
+      return;
+    }
+
+    // 7. Observações / comentários opcionais do cliente
+    if (
+      /\bOBSERVAC(AO|OES)\b/.test(tituloNorm) ||
+      /\bCOMENTARIOS?\b/.test(tituloNorm) ||
+      /\bRECADO\b/.test(tituloNorm) ||
+      /\bMENSAGEM\b/.test(tituloNorm)
+    ) {
+      observacoesCliente = limparObservacao(valorTexto);
     }
   });
 
   return {
     responseId: responseId,
     nomeEmpresa: nomeEmpresa,
+    cnpj: cnpj,
     mesReferencia: mesReferencia,
     anoReferencia: anoReferencia,
     emailCliente: emailCliente,
+    observacoesCliente: observacoesCliente,
     idsArquivos: idsArquivos
   };
 }
@@ -430,15 +630,50 @@ function extrairDadosFormulario(e, cfg) {
 // =====================================================================
 //  ORGANIZAÇÃO DE PASTAS E PROCESSAMENTO DE ARQUIVOS
 // =====================================================================
-function obterPastaRaiz(primeiroArquivoId, cfg) {
+function obterPastaRaiz(idsArquivos, cfg) {
   if (estaConfigurado(cfg.ID_PASTA_RAIZ)) {
     return executarComRetry(() => DriveApp.getFolderById(cfg.ID_PASTA_RAIZ), cfg);
   }
 
+  const listaIds = Array.isArray(idsArquivos) ? idsArquivos : [idsArquivos];
+  let ultimoErro = null;
+
+  for (let i = 0; i < listaIds.length; i++) {
+    const arquivoId = listaIds[i];
+    if (!arquivoId) continue;
+    try {
+      return executarComRetry(() => {
+        const arquivo = DriveApp.getFileById(arquivoId);
+        const parents = arquivo.getParents();
+        return parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+      }, cfg);
+    } catch (erro) {
+      ultimoErro = erro;
+      console.error(`Aviso: Não foi possível obter pasta pai via arquivo ID ${arquivoId}: ${erro.message || erro}`);
+    }
+  }
+
+  throw new Error(
+    `Não foi possível determinar a pasta raiz de destino a partir dos arquivos enviados` +
+    (ultimoErro ? ` (${ultimoErro.message || ultimoErro})` : ".")
+  );
+}
+
+function listarNomesArquivosPasta(pastaDestino, cfg) {
+  if (!pastaDestino || typeof pastaDestino.getFiles !== "function") {
+    return null;
+  }
+
   return executarComRetry(() => {
-    const arquivo = DriveApp.getFileById(primeiroArquivoId);
-    const parents = arquivo.getParents();
-    return parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+    const nomes = new Set();
+    const iterador = pastaDestino.getFiles();
+    while (iterador.hasNext()) {
+      const arq = iterador.next();
+      if (arq && typeof arq.getName === "function") {
+        nomes.add(String(arq.getName()).toLowerCase());
+      }
+    }
+    return nomes;
   }, cfg);
 }
 
@@ -446,33 +681,55 @@ function processarArquivos(idsArquivos, empresa, mes, ano, pastaDestino, cfg) {
   const sucessos = [];
   const falhas = [];
   const prefixoBase = `${sanitizarNomeArquivo(empresa)} - ${sanitizarNomeArquivo(mes)} - ${sanitizarNomeArquivo(ano)}`;
+  const maxNome = Number(cfg && cfg.TAMANHO_MAX_NOME_ARQUIVO) || 180;
+
+  // Carrega nomes existentes na pasta uma única vez para evitar chamadas N+1 ao Drive
+  const nomesExistentes = listarNomesArquivosPasta(pastaDestino, cfg);
 
   idsArquivos.forEach(id => {
+    // Estado preservado entre tentativas de retry para manter nomeOriginal intacto e operação idempotente
+    const estado = {
+      nomeOriginal: null,
+      tamanhoBytes: 0,
+      nomeFinal: null
+    };
+
     try {
       const info = executarComRetry(() => {
         const arquivo = DriveApp.getFileById(id);
-        const nomeOriginal = arquivo.getName();
-        const tamanhoBytes = typeof arquivo.getSize === "function" ? arquivo.getSize() : 0;
-        const nomeOriginalSeguro = sanitizarNomeArquivo(nomeOriginal) || `arquivo_${id}`;
 
-        const nomeDesejado = nomeOriginalSeguro.toUpperCase().startsWith(prefixoBase.toUpperCase() + " - ")
-          ? nomeOriginalSeguro
-          : `${prefixoBase} - ${nomeOriginalSeguro}`;
+        if (estado.nomeOriginal === null) {
+          estado.nomeOriginal = arquivo.getName();
+          estado.tamanhoBytes = typeof arquivo.getSize === "function" ? arquivo.getSize() : 0;
 
-        const nomeFinal = gerarNomeArquivoUnico(pastaDestino, nomeDesejado);
-        arquivo.setName(nomeFinal);
+          const nomeOriginalSeguro = sanitizarNomeArquivo(estado.nomeOriginal) || `arquivo_${id}`;
+          const nomeComPrefixo = nomeOriginalSeguro.toUpperCase().startsWith(prefixoBase.toUpperCase() + " - ")
+            ? nomeOriginalSeguro
+            : `${prefixoBase} - ${nomeOriginalSeguro}`;
+
+          const nomeTruncado = truncarNomeArquivo(nomeComPrefixo, maxNome);
+          estado.nomeFinal = gerarNomeArquivoUnico(pastaDestino, nomeTruncado, nomesExistentes, maxNome);
+        }
+
+        if (arquivo.getName() !== estado.nomeFinal) {
+          arquivo.setName(estado.nomeFinal);
+        }
+
         arquivo.moveTo(pastaDestino);
 
         return {
           id: id,
-          nomeOriginal: nomeOriginal,
-          nomeFinal: nomeFinal,
-          tamanhoBytes: tamanhoBytes,
-          tamanhoFormatado: formatarTamanhoArquivo(tamanhoBytes),
+          nomeOriginal: estado.nomeOriginal,
+          nomeFinal: estado.nomeFinal,
+          tamanhoBytes: estado.tamanhoBytes,
+          tamanhoFormatado: formatarTamanhoArquivo(estado.tamanhoBytes),
           url: typeof arquivo.getUrl === "function" ? arquivo.getUrl() : ""
         };
       }, cfg);
 
+      if (nomesExistentes && info.nomeFinal) {
+        nomesExistentes.add(info.nomeFinal.toLowerCase());
+      }
       sucessos.push(info);
     } catch (erro) {
       console.error(`Falha ao processar arquivo ID ${id}: ${erro.toString()}`);
@@ -486,24 +743,39 @@ function processarArquivos(idsArquivos, empresa, mes, ano, pastaDestino, cfg) {
   return { sucessos: sucessos, falhas: falhas };
 }
 
-function gerarNomeArquivoUnico(pastaDestino, nomeDesejado) {
-  if (!arquivoExisteNaPasta(pastaDestino, nomeDesejado)) {
+function gerarNomeArquivoUnico(pastaDestino, nomeDesejado, nomesExistentes, maxComprimento) {
+  const existe = candidato => {
+    if (nomesExistentes) {
+      return nomesExistentes.has(candidato.toLowerCase());
+    }
+    return arquivoExisteNaPasta(pastaDestino, candidato);
+  };
+
+  if (!existe(nomeDesejado)) {
     return nomeDesejado;
   }
 
+  const maxLen = Number(maxComprimento) > 20 ? Number(maxComprimento) : 180;
   const ultimoPonto = nomeDesejado.lastIndexOf(".");
   const temExtensao = ultimoPonto > 0 && ultimoPonto < nomeDesejado.length - 1;
-  const base = temExtensao ? nomeDesejado.slice(0, ultimoPonto) : nomeDesejado;
+  const baseOriginal = temExtensao ? nomeDesejado.slice(0, ultimoPonto) : nomeDesejado;
   const extensao = temExtensao ? nomeDesejado.slice(ultimoPonto) : "";
 
   let contador = 2;
-  let candidato = `${base} (${contador})${extensao}`;
-  while (arquivoExisteNaPasta(pastaDestino, candidato) && contador < 1000) {
+  let candidato = montarNomeComSufixo(baseOriginal, extensao, contador, maxLen);
+  while (existe(candidato) && contador < 1000) {
     contador++;
-    candidato = `${base} (${contador})${extensao}`;
+    candidato = montarNomeComSufixo(baseOriginal, extensao, contador, maxLen);
   }
 
   return candidato;
+}
+
+function montarNomeComSufixo(base, extensao, contador, maxLen) {
+  const sufixo = ` (${contador})`;
+  const limiteBase = Math.max(1, maxLen - sufixo.length - extensao.length);
+  const baseAjustada = base.length > limiteBase ? base.slice(0, limiteBase).trim() : base;
+  return `${baseAjustada}${sufixo}${extensao}`;
 }
 
 function arquivoExisteNaPasta(pasta, nomeArquivo) {
@@ -516,19 +788,22 @@ function arquivoExisteNaPasta(pasta, nomeArquivo) {
 //  GERA O PROTOCOLO EM PDF
 // =====================================================================
 function gerarProtocoloPDF(dados, pastaDestino, cfg) {
-  const nomeDoc = sanitizarNomeArquivo(
-    `PROTOCOLO - ${dados.protocoloId} - ${dados.empresa} - ${dados.mes} ${dados.ano}.pdf`
+  const maxNome = Number(cfg && cfg.TAMANHO_MAX_NOME_ARQUIVO) || 180;
+  const nomeMarca = (cfg && cfg.NOME_REMETENTE) ? String(cfg.NOME_REMETENTE).trim() : "Portal de Documentos";
+  const nomeDoc = truncarNomeArquivo(
+    sanitizarNomeArquivo(`PROTOCOLO - ${dados.protocoloId} - ${dados.empresa} - ${dados.mes} ${dados.ano}.pdf`),
+    maxNome
   );
 
-  // 1. Prepara a logo (com cache em Base64 e fallback visual caso não exista)
+  // 1. Prepara a logo (com validação de tamanho, cache em Base64 e fallback visual)
   const imgDataUrl = obterLogoDataUrl(cfg);
   const cabecalhoVisualHtml = imgDataUrl
     ? `<div style="text-align: center; margin-bottom: 24px;">
-         <img src="${imgDataUrl}" style="max-width: 480px; max-height: 140px; height: auto;" alt="Assessoria Coelho" />
+         <img src="${imgDataUrl}" style="max-width: 480px; max-height: 140px; height: auto;" alt="${escaparHtml(nomeMarca)}" />
        </div>`
     : `<div style="text-align: center; margin-bottom: 24px; padding: 16px; background-color: #1a1a1a; border-bottom: 4px solid #d4af37;">
          <span style="color: #d4af37; font-size: 22px; font-weight: bold; letter-spacing: 2px;">
-           ASSESSORIA COELHO
+           ${escaparHtml(nomeMarca.toUpperCase())}
          </span>
        </div>`;
 
@@ -544,8 +819,18 @@ function gerarProtocoloPDF(dados, pastaDestino, cfg) {
     `;
   }).join("");
 
+  const linhaCnpj = dados.cnpj
+    ? `<strong style="color: #000000;">CNPJ:</strong> ${escaparHtml(dados.cnpj)}<br>`
+    : "";
+
   const linhaEmailCliente = dados.emailCliente
     ? `<strong style="color: #000000;">E-mail do Remetente:</strong> ${escaparHtml(dados.emailCliente)}<br>`
+    : "";
+
+  const blocoObsClienteHtml = dados.observacoesCliente
+    ? `<div style="background-color: #f9fafb; border-left: 4px solid #6b7280; padding: 12px; margin-top: 18px; font-size: 12px; color: #222222;">
+         <strong>Observações do Cliente:</strong> ${escaparHtml(dados.observacoesCliente)}
+       </div>`
     : "";
 
   const avisoParcialHtml = (dados.falhasArquivos && dados.falhasArquivos.length > 0)
@@ -576,6 +861,7 @@ function gerarProtocoloPDF(dados, pastaDestino, cfg) {
       <div style="background-color: #f5f5f5; border-left: 4px solid #d4af37; padding: 15px; margin-bottom: 26px; font-size: 13px; line-height: 1.8;">
         <strong style="color: #000000;">Data/Hora do Envio:</strong> ${escaparHtml(dados.dataHora)}<br>
         <strong style="color: #000000;">Empresa Cliente:</strong> ${escaparHtml(dados.empresa)}<br>
+        ${linhaCnpj}
         <strong style="color: #000000;">Mês de Referência:</strong> ${escaparHtml(dados.mes)}<br>
         <strong style="color: #000000;">Ano de Referência:</strong> ${escaparHtml(dados.ano)}<br>
         ${linhaEmailCliente}
@@ -597,13 +883,14 @@ function gerarProtocoloPDF(dados, pastaDestino, cfg) {
         </tbody>
       </table>
 
+      ${blocoObsClienteHtml}
       ${avisoParcialHtml}
 
       <hr style="border: 0; border-top: 1px solid #cccccc; margin-top: 48px; margin-bottom: 16px;">
 
       <div style="text-align: center;">
         <p style="color: #555555; font-style: italic; font-size: 11px; margin-bottom: 5px;">
-          Este é um protocolo gerado automaticamente e serve como comprovante de entrega para a Assessoria Coelho.
+          Este é um protocolo gerado automaticamente e serve como comprovante de entrega para ${escaparHtml(nomeMarca)}.
         </p>
         <p style="color: #000000; font-weight: bold; font-size: 10px;">
           Desenvolvido por: Rodrigo Mateus Silva
@@ -646,8 +933,27 @@ function obterLogoDataUrl(cfg) {
   }
 
   try {
-    const imagemBlob = DriveApp.getFileById(cfg.ID_LOGO).getBlob();
-    const base64 = Utilities.base64Encode(imagemBlob.getBytes());
+    const arquivoLogo = DriveApp.getFileById(cfg.ID_LOGO);
+    const maxBytes = Number(cfg.TAMANHO_MAX_LOGO_BYTES) || 512000;
+    const tamanhoArquivo = typeof arquivoLogo.getSize === "function" ? arquivoLogo.getSize() : 0;
+
+    if (tamanhoArquivo > maxBytes) {
+      console.log(
+        `Aviso: Logo excede o tamanho máximo permitido (${formatarTamanhoArquivo(tamanhoArquivo)} > ${formatarTamanhoArquivo(maxBytes)}). Usando cabeçalho textual.`
+      );
+      return "";
+    }
+
+    const imagemBlob = arquivoLogo.getBlob();
+    const bytes = imagemBlob.getBytes();
+    if (bytes && bytes.length > maxBytes) {
+      console.log(
+        `Aviso: Blob da logo excede o tamanho máximo (${formatarTamanhoArquivo(bytes.length)} > ${formatarTamanhoArquivo(maxBytes)}). Usando cabeçalho textual.`
+      );
+      return "";
+    }
+
+    const base64 = Utilities.base64Encode(bytes);
     const dataUrl = `data:${imagemBlob.getContentType()};base64,${base64}`;
 
     // CacheService tem limite de 100 KB por chave
@@ -671,9 +977,14 @@ function obterLogoDataUrl(cfg) {
 //  E-MAIL PARA O ESCRITÓRIO
 // =====================================================================
 function enviarEmailNotificacao(dados, cfg) {
-  if (!estaConfigurado(dados.destinatario) || !validarEmail(dados.destinatario)) {
+  const destinatariosValidos = normalizarListaEmails(dados.destinatario);
+  if (!estaConfigurado(dados.destinatario) || !destinatariosValidos) {
     throw new Error(`EMAIL_DESTINO não configurado ou inválido: "${dados.destinatario}"`);
   }
+
+  const saudacao = (cfg.SAUDACAO_EQUIPE && String(cfg.SAUDACAO_EQUIPE).trim())
+    ? String(cfg.SAUDACAO_EQUIPE).trim()
+    : "Olá, equipe.";
 
   const tagStatus = dados.falhasArquivos && dados.falhasArquivos.length > 0 ? "[SISTEMA - PARCIAL]" : "[SISTEMA]";
   const assunto = `${tagStatus} Novo Envio: ${dados.empresa} - ${dados.mes}/${dados.ano} (${dados.protocoloId})`;
@@ -688,13 +999,15 @@ function enviarEmailNotificacao(dados, cfg) {
     : "";
 
   const corpoTexto =
-    `Olá, Lúcio e equipe.\n\n` +
+    `${saudacao}\n\n` +
     `Um novo pacote de documentos foi recebido e organizado automaticamente.\n\n` +
     `PROTOCOLO: ${dados.protocoloId}\n` +
     `EMPRESA: ${dados.empresa}\n` +
+    (dados.cnpj ? `CNPJ: ${dados.cnpj}\n` : "") +
     `REFERÊNCIA: ${dados.mes}/${dados.ano}\n` +
     `DATA: ${dados.dataHora}\n` +
     (dados.emailCliente ? `E-MAIL CLIENTE: ${dados.emailCliente}\n` : "") +
+    (dados.observacoesCliente ? `OBSERVAÇÕES DO CLIENTE: ${dados.observacoesCliente}\n` : "") +
     `ARQUIVOS (${dados.arquivos.length} - ${dados.tamanhoTotalFormatado}):\n${listaTexto}\n` +
     `${blocoFalhasTexto}\n` +
     `Pasta no Google Drive: ${dados.linkPasta}\n` +
@@ -705,6 +1018,12 @@ function enviarEmailNotificacao(dados, cfg) {
   const listaHtml = dados.arquivos
     .map(arq => `<li style="margin-bottom: 4px;">${escaparHtml(arq.nomeOriginal)} <span style="color:#666;">(${escaparHtml(arq.tamanhoFormatado)})</span></li>`)
     .join("");
+
+  const blocoObsHtml = dados.observacoesCliente
+    ? `<div style="background:#f3f4f6;border-left:4px solid #6b7280;padding:10px 14px;margin:14px 0;">
+         <strong>Observações do cliente:</strong> ${escaparHtml(dados.observacoesCliente)}
+       </div>`
+    : "";
 
   const blocoFalhasHtml = (dados.falhasArquivos && dados.falhasArquivos.length > 0)
     ? `<div style="background:#fff3cd;border-left:4px solid #f59e0b;padding:12px;margin:16px 0;">
@@ -720,15 +1039,17 @@ function enviarEmailNotificacao(dados, cfg) {
         <div style="font-size: 12px; color: #e5e5e5; margin-top: 4px;">Protocolo ${escaparHtml(dados.protocoloId)}</div>
       </div>
       <div style="padding: 20px; border: 1px solid #e5e5e5; border-top: none;">
-        <p>Olá, Lúcio e equipe.</p>
+        <p>${escaparHtml(saudacao)}</p>
         <p>Um novo pacote de documentos foi recebido e organizado automaticamente:</p>
         <div style="background: #f7f7f7; border-left: 4px solid #d4af37; padding: 12px 16px; margin: 16px 0; line-height: 1.7;">
           <strong>Empresa:</strong> ${escaparHtml(dados.empresa)}<br>
+          ${dados.cnpj ? `<strong>CNPJ:</strong> ${escaparHtml(dados.cnpj)}<br>` : ""}
           <strong>Referência:</strong> ${escaparHtml(dados.mes)} / ${escaparHtml(dados.ano)}<br>
           <strong>Data/Hora:</strong> ${escaparHtml(dados.dataHora)}<br>
           ${dados.emailCliente ? `<strong>E-mail do Cliente:</strong> ${escaparHtml(dados.emailCliente)}<br>` : ""}
           <strong>Total:</strong> ${dados.arquivos.length} arquivo(s) (${escaparHtml(dados.tamanhoTotalFormatado)})
         </div>
+        ${blocoObsHtml}
         <p style="margin-bottom: 6px;"><strong>Documentos recebidos:</strong></p>
         <ol style="margin-top: 0; padding-left: 20px;">${listaHtml}</ol>
         ${blocoFalhasHtml}
@@ -744,13 +1065,24 @@ function enviarEmailNotificacao(dados, cfg) {
     </div>
   `;
 
-  MailApp.sendEmail({
-    to: dados.destinatario,
+  const opcoesEmail = {
+    to: destinatariosValidos,
     subject: assunto,
     body: corpoTexto,
     htmlBody: corpoHtml,
     name: cfg.NOME_REMETENTE
-  });
+  };
+
+  if (estaConfigurado(dados.copia)) {
+    const ccValido = normalizarListaEmails(dados.copia);
+    if (ccValido) {
+      opcoesEmail.cc = ccValido;
+    } else {
+      console.log(`Aviso: EMAIL_COPIA inválido e ignorado: "${dados.copia}"`);
+    }
+  }
+
+  MailApp.sendEmail(opcoesEmail);
 }
 
 
@@ -769,6 +1101,7 @@ function enviarConfirmacaoCliente(dados, cfg) {
     `Confirmamos o recebimento dos seus documentos referentes a ${dados.mes}/${dados.ano}.\n\n` +
     `PROTOCOLO: ${dados.protocoloId}\n` +
     `EMPRESA: ${dados.empresa}\n` +
+    (dados.cnpj ? `CNPJ: ${dados.cnpj}\n` : "") +
     `DATA DO ENVIO: ${dados.dataHora}\n` +
     `DOCUMENTOS RECEBIDOS (${dados.arquivos.length}):\n${listaTexto}\n\n` +
     (dados.anexoProtocolo ? `O comprovante de protocolo em PDF segue anexado a este e-mail.\n\n` : "") +
@@ -793,6 +1126,7 @@ function enviarConfirmacaoCliente(dados, cfg) {
         <div style="background: #f7f7f7; border-left: 4px solid #d4af37; padding: 12px 16px; margin: 16px 0; line-height: 1.7;">
           <strong>Protocolo:</strong> ${escaparHtml(dados.protocoloId)}<br>
           <strong>Empresa:</strong> ${escaparHtml(dados.empresa)}<br>
+          ${dados.cnpj ? `<strong>CNPJ:</strong> ${escaparHtml(dados.cnpj)}<br>` : ""}
           <strong>Data/Hora do Envio:</strong> ${escaparHtml(dados.dataHora)}<br>
           <strong>Total de Arquivos:</strong> ${dados.arquivos.length}
         </div>
@@ -826,14 +1160,67 @@ function enviarConfirmacaoCliente(dados, cfg) {
 
 
 // =====================================================================
+//  NOTIFICAÇÃO OPCIONAL VIA WEBHOOK (Google Chat / Slack / Teams)
+// =====================================================================
+function enviarNotificacaoWebhook(dados, cfg) {
+  const url = String(cfg.WEBHOOK_URL || "").trim();
+  if (!/^https:\/\//i.test(url)) {
+    throw new Error("WEBHOOK_URL deve começar com https://");
+  }
+  if (typeof UrlFetchApp === "undefined" || typeof UrlFetchApp.fetch !== "function") {
+    throw new Error("UrlFetchApp indisponível neste ambiente.");
+  }
+
+  const texto =
+    `[${dados.status}] Novo envio de documentos - ${dados.empresa}` +
+    (dados.cnpj ? ` (${dados.cnpj})` : "") +
+    `\nCompetência: ${dados.mes}/${dados.ano}` +
+    `\nProtocolo: ${dados.protocoloId}` +
+    `\nArquivos: ${dados.qtdArquivos} (${dados.tamanhoTotalFormatado})` +
+    (dados.observacoesCliente ? `\nObs.: ${dados.observacoesCliente}` : "") +
+    `\nPasta: ${dados.linkPasta}` +
+    `\nProtocolo PDF: ${dados.linkProtocolo}`;
+
+  const payload = {
+    text: texto,
+    protocoloId: dados.protocoloId,
+    empresa: dados.empresa,
+    cnpj: dados.cnpj || "",
+    mes: dados.mes,
+    ano: dados.ano,
+    status: dados.status,
+    qtdArquivos: dados.qtdArquivos,
+    tamanhoTotal: dados.tamanhoTotalFormatado,
+    linkPasta: dados.linkPasta,
+    linkProtocolo: dados.linkProtocolo
+  };
+
+  const resp = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+
+  if (resp && typeof resp.getResponseCode === "function") {
+    const code = resp.getResponseCode();
+    if (code >= 400) {
+      throw new Error(`Webhook retornou HTTP ${code}`);
+    }
+  }
+}
+
+
+// =====================================================================
 //  ALERTA AUTOMÁTICO DE ERRO PARA O ADMINISTRADOR
 // =====================================================================
 function enviarAlertaErro(error, contexto, cfg) {
-  const destinoAlerta = estaConfigurado(cfg.EMAIL_ALERTA_ERRO)
+  const destinoBruto = estaConfigurado(cfg.EMAIL_ALERTA_ERRO)
     ? cfg.EMAIL_ALERTA_ERRO
     : cfg.EMAIL_DESTINO;
 
-  if (!estaConfigurado(destinoAlerta) || !validarEmail(destinoAlerta)) {
+  const destinoValido = normalizarListaEmails(destinoBruto);
+  if (!estaConfigurado(destinoBruto) || !destinoValido) {
     console.error("Aviso: E-mail de alerta não configurado/inválido; alerta não enviado.");
     return;
   }
@@ -843,13 +1230,14 @@ function enviarAlertaErro(error, contexto, cfg) {
     const mensagemErro = error && error.stack ? error.stack : String(error);
 
     MailApp.sendEmail({
-      to: destinoAlerta,
+      to: destinoValido,
       subject: `[ERRO] Portal de Documentos - ${cfg.NOME_REMETENTE}`,
       body:
         `Houve uma falha ao processar um envio recebido no portal.\n\n` +
         `DATA/HORA: ${dataHora}\n` +
         `PROTOCOLO: ${contexto.protocoloId || "N/A"}\n` +
         `EMPRESA: ${contexto.empresa}\n` +
+        (contexto.cnpj ? `CNPJ: ${contexto.cnpj}\n` : "") +
         `REFERÊNCIA: ${contexto.mes}/${contexto.ano}\n` +
         `E-MAIL CLIENTE: ${contexto.emailCliente || "Não informado"}\n\n` +
         `DETALHE TÉCNICO DO ERRO:\n${mensagemErro}\n\n` +
@@ -863,7 +1251,7 @@ function enviarAlertaErro(error, contexto, cfg) {
 
 
 // =====================================================================
-//  REGISTRA O ENVIO NA PLANILHA DE LOG
+//  REGISTRA O ENVIO NA PLANILHA DE LOG (com retry, estilos e RichText)
 // =====================================================================
 function registrarLog(registro, cfg) {
   if (!estaConfigurado(cfg.ID_PLANILHA_LOG)) {
@@ -872,65 +1260,380 @@ function registrarLog(registro, cfg) {
   }
 
   try {
-    const planilha = SpreadsheetApp.openById(cfg.ID_PLANILHA_LOG);
-    let aba = planilha.getSheetByName(cfg.NOME_ABA_LOG);
+    return executarComRetry(() => {
+      const planilha = SpreadsheetApp.openById(cfg.ID_PLANILHA_LOG);
+      let aba = planilha.getSheetByName(cfg.NOME_ABA_LOG);
 
-    if (!aba) {
-      aba = planilha.insertSheet(cfg.NOME_ABA_LOG);
-    }
-
-    if (aba.getLastRow() === 0) {
-      const cabecalho = [
-        "Protocolo",
-        "Data/Hora",
-        "Empresa",
-        "Mês",
-        "Ano",
-        "E-mail Cliente",
-        "Qtd. Arquivos",
-        "Tamanho Total",
-        "Status",
-        "Link da Pasta",
-        "Link do Protocolo",
-        "Observações"
-      ];
-      aba.appendRow(cabecalho);
-
-      // Formatação visual corporativa do cabeçalho (tolerante se o ambiente simplificar a API)
-      try {
-        const rangeCabecalho = aba.getRange(1, 1, 1, cabecalho.length);
-        rangeCabecalho.setFontWeight("bold");
-        rangeCabecalho.setBackground("#1a1a1a");
-        rangeCabecalho.setFontColor("#d4af37");
-        if (typeof aba.setFrozenRows === "function") {
-          aba.setFrozenRows(1);
-        }
-      } catch (erroEstilo) {
-        console.log("Aviso: Não foi possível estilizar cabeçalho da planilha: " + erroEstilo.toString());
+      if (!aba) {
+        aba = planilha.insertSheet(cfg.NOME_ABA_LOG);
       }
-    }
 
-    const dataHora = Utilities.formatDate(new Date(), cfg.FUSO_HORARIO, "dd/MM/yyyy HH:mm:ss");
-    aba.appendRow([
-      sanitizarCelulaPlanilha(registro.protocoloId),
-      dataHora,
-      sanitizarCelulaPlanilha(registro.empresa),
-      sanitizarCelulaPlanilha(registro.mes),
-      sanitizarCelulaPlanilha(registro.ano),
-      sanitizarCelulaPlanilha(registro.emailCliente),
-      registro.qtdArquivos,
-      sanitizarCelulaPlanilha(registro.tamanhoTotal),
-      sanitizarCelulaPlanilha(registro.status),
-      sanitizarCelulaPlanilha(registro.linkPasta),
-      sanitizarCelulaPlanilha(registro.linkProtocolo),
-      sanitizarCelulaPlanilha(registro.observacoes)
-    ]);
+      if (aba.getLastRow() === 0) {
+        const cabecalho = [
+          "Protocolo",
+          "Data/Hora",
+          "Empresa",
+          "Mês",
+          "Ano",
+          "E-mail Cliente",
+          "Qtd. Arquivos",
+          "Tamanho Total",
+          "Status",
+          "Link da Pasta",
+          "Link do Protocolo",
+          "Observações"
+        ];
+        aba.appendRow(cabecalho);
 
-    return true;
+        // Formatação visual corporativa do cabeçalho + formatação condicional da coluna Status
+        try {
+          const rangeCabecalho = aba.getRange(1, 1, 1, cabecalho.length);
+          rangeCabecalho.setFontWeight("bold");
+          rangeCabecalho.setBackground("#1a1a1a");
+          rangeCabecalho.setFontColor("#d4af37");
+          if (typeof aba.setFrozenRows === "function") {
+            aba.setFrozenRows(1);
+          }
+          aplicarFormatacaoCondicionalStatus(aba);
+          if (typeof aba.autoResizeColumns === "function") {
+            aba.autoResizeColumns(1, cabecalho.length);
+          }
+        } catch (erroEstilo) {
+          console.log("Aviso: Não foi possível estilizar cabeçalho da planilha: " + erroEstilo.toString());
+        }
+      }
+
+      const dataHora = Utilities.formatDate(new Date(), cfg.FUSO_HORARIO, "dd/MM/yyyy HH:mm:ss");
+      aba.appendRow([
+        sanitizarCelulaPlanilha(registro.protocoloId),
+        dataHora,
+        sanitizarCelulaPlanilha(registro.empresa),
+        sanitizarCelulaPlanilha(registro.mes),
+        sanitizarCelulaPlanilha(registro.ano),
+        sanitizarCelulaPlanilha(registro.emailCliente),
+        registro.qtdArquivos,
+        sanitizarCelulaPlanilha(registro.tamanhoTotal),
+        sanitizarCelulaPlanilha(registro.status),
+        sanitizarCelulaPlanilha(registro.linkPasta),
+        sanitizarCelulaPlanilha(registro.linkProtocolo),
+        sanitizarCelulaPlanilha(registro.observacoes)
+      ]);
+
+      // Aplica links clicáveis RichText sem perder compatibilidade ou abrir brecha de Formula Injection
+      if (cfg.USAR_HYPERLINK_PLANILHA) {
+        aplicarLinksRichText(aba, aba.getLastRow(), registro.linkPasta, registro.linkProtocolo);
+      }
+
+      return true;
+    }, cfg);
   } catch (e) {
     console.error("Falha ao registrar log: " + e.toString());
     return false;
   }
+}
+
+function aplicarFormatacaoCondicionalStatus(aba) {
+  if (
+    typeof SpreadsheetApp === "undefined" ||
+    typeof SpreadsheetApp.newConditionalFormatRule !== "function" ||
+    typeof aba.setConditionalFormatRules !== "function"
+  ) {
+    return;
+  }
+
+  const rangeStatus = aba.getRange(2, 9, 1000, 1);
+  const definicoes = [
+    { valor: "OK", bg: "#d1fae5", fg: "#065f46" },
+    { valor: "PARCIAL", bg: "#fef3c7", fg: "#92400e" },
+    { valor: "ERRO", bg: "#fee2e2", fg: "#991b1b" },
+    { valor: "SEM_ARQUIVOS", bg: "#f3f4f6", fg: "#374151" }
+  ];
+
+  const regras = definicoes.map(def =>
+    SpreadsheetApp.newConditionalFormatRule()
+      .whenTextEqualTo(def.valor)
+      .setBackground(def.bg)
+      .setFontColor(def.fg)
+      .setRanges([rangeStatus])
+      .build()
+  );
+
+  aba.setConditionalFormatRules(regras);
+}
+
+function aplicarLinksRichText(aba, linha, urlPasta, urlProtocolo) {
+  if (
+    typeof SpreadsheetApp === "undefined" ||
+    typeof SpreadsheetApp.newRichTextValue !== "function"
+  ) {
+    return;
+  }
+
+  try {
+    if (urlPasta && /^https:\/\//i.test(urlPasta)) {
+      const celulaPasta = aba.getRange(linha, 10, 1, 1);
+      if (celulaPasta && typeof celulaPasta.setRichTextValue === "function") {
+        const rtPasta = SpreadsheetApp.newRichTextValue()
+          .setText("Abrir Pasta")
+          .setLinkUrl(urlPasta)
+          .build();
+        celulaPasta.setRichTextValue(rtPasta);
+      }
+    }
+    if (urlProtocolo && /^https:\/\//i.test(urlProtocolo)) {
+      const celulaProt = aba.getRange(linha, 11, 1, 1);
+      if (celulaProt && typeof celulaProt.setRichTextValue === "function") {
+        const rtProt = SpreadsheetApp.newRichTextValue()
+          .setText("Abrir Protocolo")
+          .setLinkUrl(urlProtocolo)
+          .build();
+        celulaProt.setRichTextValue(rtProt);
+      }
+    }
+  } catch (e) {
+    console.log("Aviso: Não foi possível aplicar RichText nos links da planilha: " + e.toString());
+  }
+}
+
+
+// =====================================================================
+//  UTILITÁRIOS OPERACIONAIS (execute manualmente ou por gatilho)
+// =====================================================================
+
+/**
+ * Instala o gatilho "Ao enviar formulário" de forma idempotente (não cria duplicados).
+ */
+function instalarTrigger() {
+  if (typeof ScriptApp === "undefined" || typeof ScriptApp.getProjectTriggers !== "function") {
+    throw new Error("ScriptApp indisponível neste ambiente.");
+  }
+
+  const existentes = ScriptApp.getProjectTriggers() || [];
+  const jaExiste = existentes.some(t =>
+    typeof t.getHandlerFunction === "function" && t.getHandlerFunction() === "aoEnviarFormulario"
+  );
+
+  if (jaExiste) {
+    console.log("Gatilho 'aoEnviarFormulario' já está instalado.");
+    return { criado: false, jaExistia: true, mensagem: "Gatilho já estava instalado." };
+  }
+
+  if (typeof FormApp === "undefined" || typeof FormApp.getActiveForm !== "function") {
+    throw new Error("FormApp.getActiveForm() indisponível. Vincule o script a um Google Form.");
+  }
+
+  const form = FormApp.getActiveForm();
+  if (!form) {
+    throw new Error("Nenhum Google Form ativo encontrado vinculado a este projeto.");
+  }
+
+  ScriptApp.newTrigger("aoEnviarFormulario")
+    .forForm(form)
+    .onFormSubmit()
+    .create();
+
+  console.log("Gatilho 'aoEnviarFormulario' instalado com sucesso.");
+  return { criado: true, jaExistia: false, mensagem: "Gatilho instalado com sucesso." };
+}
+
+/**
+ * Reprocessa manualmente uma resposta específica do formulário pelo responseId,
+ * ignorando o bloqueio de idempotência (útil para recuperar envios com ERRO ou PARCIAL).
+ */
+function reprocessarRespostaPorId(responseId) {
+  if (!responseId || !String(responseId).trim()) {
+    throw new Error("Informe um responseId válido para reprocessamento.");
+  }
+  if (typeof FormApp === "undefined" || typeof FormApp.getActiveForm !== "function") {
+    throw new Error("FormApp.getActiveForm() indisponível.");
+  }
+
+  const form = FormApp.getActiveForm();
+  if (!form) {
+    throw new Error("Nenhum formulário ativo encontrado.");
+  }
+
+  const resposta = form.getResponse(String(responseId).trim());
+  if (!resposta) {
+    throw new Error(`Resposta não encontrada no formulário para o ID: ${responseId}`);
+  }
+
+  return processarEventoFormulario({ response: resposta }, { ignorarIdempotencia: true });
+}
+
+/**
+ * Reprocessa manualmente a última resposta registrada no Google Form ativo.
+ */
+function reprocessarUltimaResposta() {
+  if (typeof FormApp === "undefined" || typeof FormApp.getActiveForm !== "function") {
+    throw new Error("FormApp.getActiveForm() indisponível.");
+  }
+
+  const form = FormApp.getActiveForm();
+  if (!form) {
+    throw new Error("Nenhum formulário ativo encontrado.");
+  }
+
+  const respostas = form.getResponses() || [];
+  if (respostas.length === 0) {
+    throw new Error("O formulário ainda não possui respostas registradas.");
+  }
+
+  const ultima = respostas[respostas.length - 1];
+  return processarEventoFormulario({ response: ultima }, { ignorarIdempotencia: true });
+}
+
+/**
+ * Gera e envia por e-mail um relatório de pendências documentais cruzando a aba
+ * `Clientes` (coluna A = Empresa, B = E-mail opcional, C = Ativo SIM/NAO opcional)
+ * com os envios `OK`/`PARCIAL` da aba `Registros` para a competência informada.
+ * Pode ser executado manualmente ou agendado em um gatilho semanal/mensal.
+ */
+function enviarRelatorioPendencias(mesAlvo, anoAlvo) {
+  const cfg = obterConfiguracao();
+
+  if (!estaConfigurado(cfg.ID_PLANILHA_LOG)) {
+    throw new Error("ID_PLANILHA_LOG não configurado para gerar relatório de pendências.");
+  }
+  const destinatarios = normalizarListaEmails(cfg.EMAIL_DESTINO);
+  if (!estaConfigurado(cfg.EMAIL_DESTINO) || !destinatarios) {
+    throw new Error("EMAIL_DESTINO não configurado ou inválido.");
+  }
+
+  const agora = new Date();
+  const mesPadrao = Utilities.formatDate(agora, cfg.FUSO_HORARIO, "MM");
+  const anoPadrao = Utilities.formatDate(agora, cfg.FUSO_HORARIO, "yyyy");
+  const mesNorm = normalizarMes(mesAlvo || mesPadrao, cfg.PADRONIZAR_MES_NUMERICO);
+  const anoNorm = normalizarAno(anoAlvo || anoPadrao);
+
+  const planilha = executarComRetry(() => SpreadsheetApp.openById(cfg.ID_PLANILHA_LOG), cfg);
+  const abaClientes = planilha.getSheetByName(cfg.NOME_ABA_CLIENTES);
+  if (!abaClientes) {
+    throw new Error(
+      `Aba "${cfg.NOME_ABA_CLIENTES}" não encontrada na planilha. Crie-a com o nome das empresas na coluna A.`
+    );
+  }
+
+  const linhasClientes = lerValoresAba(abaClientes);
+  const clientesAtivos = [];
+  for (let i = 1; i < linhasClientes.length; i++) {
+    const linha = linhasClientes[i] || [];
+    const nomeBruto = String(linha[0] || "").trim();
+    if (!nomeBruto) continue;
+
+    const flagAtivo = normalizar(linha[2] || "SIM");
+    if (flagAtivo === "NAO" || flagAtivo === "INATIVO" || flagAtivo === "FALSE" || flagAtivo === "0") {
+      continue;
+    }
+
+    clientesAtivos.push({
+      nome: nomeBruto,
+      chave: sanitizarNomeArquivo(normalizar(nomeBruto)),
+      email: String(linha[1] || "").trim()
+    });
+  }
+
+  const abaLog = planilha.getSheetByName(cfg.NOME_ABA_LOG);
+  const linhasLog = abaLog ? lerValoresAba(abaLog) : [];
+  const empresasEntregues = new Set();
+
+  for (let i = 1; i < linhasLog.length; i++) {
+    const linha = linhasLog[i] || [];
+    const empresaLog = sanitizarNomeArquivo(normalizar(String(linha[2] || "").replace(/^'/, "")));
+    const mesLog = normalizarMes(String(linha[3] || ""), cfg.PADRONIZAR_MES_NUMERICO);
+    const anoLog = normalizarAno(String(linha[4] || ""));
+    const statusLog = normalizar(String(linha[8] || ""));
+
+    if (
+      empresaLog &&
+      mesLog === mesNorm &&
+      anoLog === anoNorm &&
+      (statusLog === "OK" || statusLog === "PARCIAL")
+    ) {
+      empresasEntregues.add(empresaLog);
+    }
+  }
+
+  const entregues = [];
+  const pendentes = [];
+  clientesAtivos.forEach(cli => {
+    if (empresasEntregues.has(cli.chave)) {
+      entregues.push(cli);
+    } else {
+      pendentes.push(cli);
+    }
+  });
+
+  const competencia = `${mesNorm}/${anoNorm}`;
+  const listaPendentesTexto = pendentes.length > 0
+    ? pendentes.map((c, idx) => `  ${idx + 1}. ${c.nome}${c.email ? ` (${c.email})` : ""}`).join("\n")
+    : "  Nenhum cliente pendente!";
+
+  const listaEntreguesTexto = entregues.length > 0
+    ? entregues.map((c, idx) => `  ${idx + 1}. ${c.nome}`).join("\n")
+    : "  Nenhuma entrega registrada ainda.";
+
+  const corpoTexto =
+    `Relatório de Pendências Documentais - ${competencia}\n\n` +
+    `Total de clientes ativos: ${clientesAtivos.length}\n` +
+    `Entregues: ${entregues.length}\n` +
+    `Pendentes: ${pendentes.length}\n\n` +
+    `PENDENTES:\n${listaPendentesTexto}\n\n` +
+    `ENTREGUES:\n${listaEntreguesTexto}\n\n` +
+    `Sistema Automatizado - ${cfg.NOME_REMETENTE}`;
+
+  const listaPendentesHtml = pendentes.length > 0
+    ? `<ol style="margin-top:0;padding-left:20px;">${pendentes.map(c =>
+        `<li>${escaparHtml(c.nome)}${c.email ? ` <span style="color:#666;">(${escaparHtml(c.email)})</span>` : ""}</li>`
+      ).join("")}</ol>`
+    : `<p style="color:#065f46;font-weight:bold;">Todos os clientes ativos já enviaram os documentos!</p>`;
+
+  const listaEntreguesHtml = entregues.length > 0
+    ? `<ol style="margin-top:0;padding-left:20px;">${entregues.map(c => `<li>${escaparHtml(c.nome)}</li>`).join("")}</ol>`
+    : `<p style="color:#666;">Nenhuma entrega registrada ainda.</p>`;
+
+  const corpoHtml = `
+    <div style="font-family: Arial, sans-serif; color: #222; max-width: 640px;">
+      <div style="background: #1a1a1a; color: #d4af37; padding: 16px 20px; border-bottom: 3px solid #d4af37;">
+        <h2 style="margin: 0; font-size: 18px;">Relatório de Pendências Documentais</h2>
+        <div style="font-size: 12px; color: #e5e5e5; margin-top: 4px;">Competência ${escaparHtml(competencia)}</div>
+      </div>
+      <div style="padding: 20px; border: 1px solid #e5e5e5; border-top: none;">
+        <div style="background: #f7f7f7; border-left: 4px solid #d4af37; padding: 12px 16px; margin-bottom: 16px; line-height: 1.7;">
+          <strong>Clientes ativos:</strong> ${clientesAtivos.length}<br>
+          <strong>Entregues:</strong> ${entregues.length}<br>
+          <strong>Pendentes:</strong> ${pendentes.length}
+        </div>
+        <h3 style="margin-bottom: 6px; color: #991b1b;">Clientes Pendentes (${pendentes.length})</h3>
+        ${listaPendentesHtml}
+        <h3 style="margin-bottom: 6px; color: #065f46;">Clientes Entregues (${entregues.length})</h3>
+        ${listaEntreguesHtml}
+      </div>
+    </div>
+  `;
+
+  MailApp.sendEmail({
+    to: destinatarios,
+    subject: `[RELATÓRIO] Pendências de Documentos - ${competencia} (${pendentes.length} pendente(s))`,
+    body: corpoTexto,
+    htmlBody: corpoHtml,
+    name: cfg.NOME_REMETENTE
+  });
+
+  return {
+    competencia: competencia,
+    totalClientes: clientesAtivos.length,
+    entregues: entregues.map(c => c.nome),
+    pendentes: pendentes.map(c => c.nome)
+  };
+}
+
+function lerValoresAba(aba) {
+  if (!aba || aba.getLastRow() === 0) return [];
+  if (typeof aba.getDataRange === "function") {
+    return aba.getDataRange().getValues() || [];
+  }
+  return [];
 }
 
 
@@ -940,22 +1643,40 @@ function registrarLog(registro, cfg) {
 function verificarConfiguracao() {
   const cfg = obterConfiguracao();
   const relatorio = {
-    emailDestinoValido: estaConfigurado(cfg.EMAIL_DESTINO) && validarEmail(cfg.EMAIL_DESTINO),
+    emailDestinoValido: estaConfigurado(cfg.EMAIL_DESTINO) && Boolean(normalizarListaEmails(cfg.EMAIL_DESTINO)),
+    emailCopiaValido: !estaConfigurado(cfg.EMAIL_COPIA) || Boolean(normalizarListaEmails(cfg.EMAIL_COPIA)),
     logoAcessivel: false,
     pastaRaizAcessivel: !estaConfigurado(cfg.ID_PASTA_RAIZ),
     planilhaLogAcessivel: !estaConfigurado(cfg.ID_PLANILHA_LOG),
+    webhookValido: !estaConfigurado(cfg.WEBHOOK_URL) || /^https:\/\//i.test(String(cfg.WEBHOOK_URL).trim()),
+    triggerInstalado: null,
     cotaDiariaEmailRestante: null,
     avisos: []
   };
 
   if (!relatorio.emailDestinoValido) {
-    relatorio.avisos.push("EMAIL_DESTINO não está configurado com um endereço válido.");
+    relatorio.avisos.push("EMAIL_DESTINO não está configurado com endereço(s) válido(s).");
+  }
+
+  if (!relatorio.emailCopiaValido) {
+    relatorio.avisos.push("EMAIL_COPIA contém endereço(s) inválido(s).");
+  }
+
+  if (!relatorio.webhookValido) {
+    relatorio.avisos.push("WEBHOOK_URL deve iniciar com https://.");
   }
 
   if (estaConfigurado(cfg.ID_LOGO)) {
     try {
-      DriveApp.getFileById(cfg.ID_LOGO).getName();
+      const arquivoLogo = DriveApp.getFileById(cfg.ID_LOGO);
+      arquivoLogo.getName();
       relatorio.logoAcessivel = true;
+      const tam = typeof arquivoLogo.getSize === "function" ? arquivoLogo.getSize() : 0;
+      if (tam > (Number(cfg.TAMANHO_MAX_LOGO_BYTES) || 512000)) {
+        relatorio.avisos.push(
+          `ID_LOGO excede TAMANHO_MAX_LOGO_BYTES (${formatarTamanhoArquivo(tam)}). Será usado cabeçalho textual.`
+        );
+      }
     } catch (e) {
       relatorio.avisos.push("ID_LOGO inacessível no Drive: " + e.message);
     }
@@ -986,8 +1707,25 @@ function verificarConfiguracao() {
   }
 
   try {
+    if (typeof ScriptApp !== "undefined" && typeof ScriptApp.getProjectTriggers === "function") {
+      const triggers = ScriptApp.getProjectTriggers() || [];
+      relatorio.triggerInstalado = triggers.some(t =>
+        typeof t.getHandlerFunction === "function" && t.getHandlerFunction() === "aoEnviarFormulario"
+      );
+      if (!relatorio.triggerInstalado) {
+        relatorio.avisos.push("Gatilho 'aoEnviarFormulario' não encontrado. Execute instalarTrigger().");
+      }
+    }
+  } catch (e) {
+    relatorio.avisos.push("Não foi possível verificar os gatilhos do projeto.");
+  }
+
+  try {
     if (typeof MailApp.getRemainingDailyQuota === "function") {
       relatorio.cotaDiariaEmailRestante = MailApp.getRemainingDailyQuota();
+      if (relatorio.cotaDiariaEmailRestante < 10) {
+        relatorio.avisos.push(`Cota diária de e-mail baixa (${relatorio.cotaDiariaEmailRestante} restante(s)).`);
+      }
     }
   } catch (e) {
     relatorio.avisos.push("Não foi possível consultar a cota diária do MailApp.");
@@ -1002,9 +1740,11 @@ function verificarConfiguracao() {
 //  FUNÇÕES AUXILIARES
 // =====================================================================
 
-// Combina CONFIG padrão com overrides opcionais em PropertiesService
+// Combina CONFIG padrão com overrides completos (texto, booleanos, números e JSON) em PropertiesService
 function obterConfiguracao() {
   const cfg = Object.assign({}, CONFIG);
+  cfg.MAPA_PERGUNTAS = Object.assign({}, CONFIG.MAPA_PERGUNTAS || {});
+
   if (!cfg.USAR_SCRIPT_PROPERTIES) {
     return cfg;
   }
@@ -1012,28 +1752,84 @@ function obterConfiguracao() {
   try {
     if (typeof PropertiesService !== "undefined" && PropertiesService.getScriptProperties) {
       const props = PropertiesService.getScriptProperties().getProperties() || {};
+
       const chavesTexto = [
         "EMAIL_DESTINO",
+        "EMAIL_COPIA",
         "EMAIL_ALERTA_ERRO",
         "NOME_REMETENTE",
+        "SAUDACAO_EQUIPE",
         "EMAIL_RESPOSTA",
         "ID_LOGO",
         "ID_PASTA_RAIZ",
         "ID_PLANILHA_LOG",
         "NOME_ABA_LOG",
-        "FUSO_HORARIO"
+        "NOME_ABA_CLIENTES",
+        "FUSO_HORARIO",
+        "WEBHOOK_URL"
       ];
       chavesTexto.forEach(chave => {
         if (props[chave] !== undefined && String(props[chave]).trim() !== "") {
           cfg[chave] = String(props[chave]).trim();
         }
       });
+
+      const chavesBooleanas = [
+        "PADRONIZAR_MES_NUMERICO",
+        "ANEXAR_PROTOCOLO_NO_EMAIL_CLIENTE",
+        "REGISTRAR_ENVIO_SEM_ARQUIVOS",
+        "USAR_HYPERLINK_PLANILHA",
+        "IDEMPOTENCIA_PERSISTENTE"
+      ];
+      chavesBooleanas.forEach(chave => {
+        if (props[chave] !== undefined && String(props[chave]).trim() !== "") {
+          const parsed = parsearBooleano(props[chave]);
+          if (parsed !== null) {
+            cfg[chave] = parsed;
+          }
+        }
+      });
+
+      const chavesNumericas = [
+        "TIMEOUT_LOCK_MS",
+        "MAX_TENTATIVAS_RETRY",
+        "DELAY_RETRY_MS",
+        "TAMANHO_MAX_LOGO_BYTES",
+        "TAMANHO_MAX_NOME_ARQUIVO"
+      ];
+      chavesNumericas.forEach(chave => {
+        if (props[chave] !== undefined && String(props[chave]).trim() !== "") {
+          const num = Number(String(props[chave]).trim());
+          if (isFinite(num) && num >= 0) {
+            cfg[chave] = num;
+          }
+        }
+      });
+
+      if (props.MAPA_PERGUNTAS && String(props.MAPA_PERGUNTAS).trim() !== "") {
+        try {
+          const mapaObj = JSON.parse(String(props.MAPA_PERGUNTAS));
+          if (mapaObj && typeof mapaObj === "object" && !Array.isArray(mapaObj)) {
+            cfg.MAPA_PERGUNTAS = Object.assign({}, cfg.MAPA_PERGUNTAS, mapaObj);
+          }
+        } catch (erroMapa) {
+          console.log("Aviso: MAPA_PERGUNTAS em ScriptProperties não é um JSON válido.");
+        }
+      }
     }
   } catch (e) {
     console.log("Aviso: PropertiesService indisponível, usando CONFIG padrão.");
   }
 
   return cfg;
+}
+
+function parsearBooleano(valor) {
+  if (typeof valor === "boolean") return valor;
+  const norm = normalizar(valor);
+  if (norm === "TRUE" || norm === "1" || norm === "SIM") return true;
+  if (norm === "FALSE" || norm === "0" || norm === "NAO") return false;
+  return null;
 }
 
 function estaConfigurado(valor) {
@@ -1044,19 +1840,34 @@ function estaConfigurado(valor) {
   return !PLACEHOLDERS_NAO_CONFIGURADOS.some(p => upper.indexOf(p) !== -1);
 }
 
-// Idempotência: evita reprocessamento do mesmo envio em gatilhos duplicados
-function jaProcessado(responseId) {
+// Idempotência em duas camadas: CacheService (rápido) + PropertiesService (persistente por 30 dias)
+function jaProcessado(responseId, cfg) {
   try {
     if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
-      return CacheService.getScriptCache().get("PROC_" + responseId) === "1";
+      if (CacheService.getScriptCache().get("PROC_" + responseId) === "1") {
+        return true;
+      }
     }
   } catch (e) {
     console.log("Aviso: CacheService indisponível para verificação de duplicidade.");
   }
+
+  if (cfg && cfg.IDEMPOTENCIA_PERSISTENTE) {
+    try {
+      const historico = lerHistoricoIdempotencia();
+      const agora = Date.now();
+      return historico.some(item =>
+        item && item.id === responseId && (agora - item.ts) <= TTL_IDEMPOTENCIA_PERSISTENTE_MS
+      );
+    } catch (e2) {
+      console.log("Aviso: PropertiesService indisponível para verificação persistente de duplicidade.");
+    }
+  }
+
   return false;
 }
 
-function marcarComoProcessado(responseId) {
+function marcarComoProcessado(responseId, cfg) {
   try {
     if (typeof CacheService !== "undefined" && CacheService.getScriptCache) {
       CacheService.getScriptCache().put("PROC_" + responseId, "1", 21600);
@@ -1064,6 +1875,42 @@ function marcarComoProcessado(responseId) {
   } catch (e) {
     console.log("Aviso: CacheService indisponível para marcar envio processado.");
   }
+
+  if (cfg && cfg.IDEMPOTENCIA_PERSISTENTE) {
+    try {
+      if (typeof PropertiesService !== "undefined" && PropertiesService.getScriptProperties) {
+        const scriptProps = PropertiesService.getScriptProperties();
+        if (typeof scriptProps.setProperty === "function") {
+          const agora = Date.now();
+          const filtrado = lerHistoricoIdempotencia().filter(item =>
+            item && item.id && item.id !== responseId && (agora - item.ts) <= TTL_IDEMPOTENCIA_PERSISTENTE_MS
+          );
+          filtrado.push({ id: responseId, ts: agora });
+          const limitado = filtrado.slice(-MAX_ITENS_IDEMPOTENCIA_PERSISTENTE);
+          scriptProps.setProperty(CHAVE_PROPRIEDADE_IDEMPOTENCIA, JSON.stringify(limitado));
+        }
+      }
+    } catch (e2) {
+      console.log("Aviso: Não foi possível gravar idempotência persistente em PropertiesService.");
+    }
+  }
+}
+
+function lerHistoricoIdempotencia() {
+  if (typeof PropertiesService === "undefined" || !PropertiesService.getScriptProperties) {
+    return [];
+  }
+  const scriptProps = PropertiesService.getScriptProperties();
+  let bruto = "";
+  if (typeof scriptProps.getProperty === "function") {
+    bruto = scriptProps.getProperty(CHAVE_PROPRIEDADE_IDEMPOTENCIA) || "";
+  } else if (typeof scriptProps.getProperties === "function") {
+    const todas = scriptProps.getProperties() || {};
+    bruto = todas[CHAVE_PROPRIEDADE_IDEMPOTENCIA] || "";
+  }
+  if (!bruto) return [];
+  const parsed = JSON.parse(bruto);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 // Executa operação com retry e backoff exponencial para falhas transitórias
@@ -1103,32 +1950,62 @@ function normalizar(texto) {
     .replace(/\s+/g, " ");
 }
 
-// Remove caracteres problemáticos para Drive Desktop / downloads ZIP (Windows e macOS)
+// Remove caracteres problemáticos/controle para Drive Desktop e ZIP (Windows e macOS)
 function sanitizarNomeArquivo(texto) {
   if (texto === null || texto === undefined) return "";
-  return String(texto)
-    .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
+  let limpo = String(texto)
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\\/:*?"<>|]+/g, " ")
     .replace(/\s+/g, " ")
     .replace(/^[.\s]+|[.\s]+$/g, "");
+
+  if (limpo && NOMES_RESERVADOS_WINDOWS.test(limpo)) {
+    limpo = "_" + limpo;
+  }
+
+  return limpo;
 }
 
-// Padroniza mês de referência (aceita "4", "04", "Abr", "Abril", "04 - Abril", etc.)
+// Limita comprimento de nome de arquivo preservando a extensão original
+function truncarNomeArquivo(nome, maxComprimento) {
+  const texto = String(nome || "");
+  const limite = Number(maxComprimento);
+  if (!isFinite(limite) || limite <= 0 || texto.length <= limite) {
+    return texto;
+  }
+
+  const ultimoPonto = texto.lastIndexOf(".");
+  const temExtensaoCurta = ultimoPonto > 0 && (texto.length - ultimoPonto) <= 15 && ultimoPonto < texto.length - 1;
+  if (temExtensaoCurta) {
+    const ext = texto.slice(ultimoPonto);
+    const limiteBase = Math.max(1, limite - ext.length);
+    return texto.slice(0, limiteBase).replace(/[\s.\-]+$/, "") + ext;
+  }
+
+  return texto.slice(0, limite).replace(/[\s.\-]+$/, "");
+}
+
+// Padroniza mês de referência ("4", "04", "Abr", "Abril", "04/2026", "2026-04-15", "15/04/2026", etc.)
 function normalizarMes(texto, usarPrefixoNumerico) {
   const norm = normalizar(texto);
   if (!norm) return "";
 
   let encontrado = null;
 
-  // 1. Tenta correspondência por número do mês (ex.: "4", "04", "04 - ABRIL", "04/2026", "2026-04")
-  const matchIso = norm.match(/^(?:19|20)\d{2}[\-/](0?[1-9]|1[0-2])$/);
+  // 1. Data ISO (YYYY-MM ou YYYY-MM-DD) ou data BR completa (DD/MM/YYYY)
+  const matchIso = norm.match(/^(?:19|20)\d{2}[\-/](0?[1-9]|1[0-2])(?:[\-/](?:0?[1-9]|[12]\d|3[01]))?$/);
+  const matchBrData = norm.match(/^(?:0?[1-9]|[12]\d|3[01])[\-/](0?[1-9]|1[0-2])[\-/](?:19|20)\d{2}$/);
   const matchNum = norm.match(/^(0?[1-9]|1[0-2])(?:\b|[\s\-/])/);
+
   if (matchIso) {
     encontrado = MAPA_MESES[parseInt(matchIso[1], 10) - 1];
+  } else if (matchBrData) {
+    encontrado = MAPA_MESES[parseInt(matchBrData[1], 10) - 1];
   } else if (matchNum) {
     encontrado = MAPA_MESES[parseInt(matchNum[1], 10) - 1];
   }
 
-  // 2. Tenta correspondência por nome completo ou abreviação
+  // 2. Correspondência por nome completo ou abreviação
   if (!encontrado) {
     encontrado = MAPA_MESES.find(m =>
       norm === m.nome ||
@@ -1145,19 +2022,56 @@ function normalizarMes(texto, usarPrefixoNumerico) {
   return sanitizarNomeArquivo(norm);
 }
 
+// Extrai apenas um ano explícito de 4 dígitos (retorna "" se não encontrar)
+function extrairAnoExplicito(texto) {
+  const norm = normalizar(texto);
+  if (!norm) return "";
+  const match = norm.match(/\b(19|20)\d{2}\b/);
+  return match ? match[0] : "";
+}
+
 // Valida e extrai ano com 4 dígitos (ex.: "2026", "Ano 2026" -> "2026")
 function normalizarAno(texto) {
   const norm = normalizar(texto);
   if (!norm) return "";
-  const match = norm.match(/\b(19|20)\d{2}\b/);
-  if (match) return match[0];
+  const anoExplicito = extrairAnoExplicito(norm);
+  if (anoExplicito) return anoExplicito;
   return sanitizarNomeArquivo(norm);
 }
 
-// Valida sintaxe básica de endereço de e-mail
+// Formata CNPJ com 14 dígitos (XX.XXX.XXX/XXXX-XX) ou preserva texto limpo
+function formatarCnpj(valor) {
+  const texto = String(valor || "").trim();
+  if (!texto) return "";
+  const digitos = texto.replace(/\D/g, "");
+  if (digitos.length === 14) {
+    return `${digitos.slice(0, 2)}.${digitos.slice(2, 5)}.${digitos.slice(5, 8)}/${digitos.slice(8, 12)}-${digitos.slice(12)}`;
+  }
+  return texto.replace(/\s+/g, " ");
+}
+
+function limparObservacao(valor) {
+  const texto = String(valor || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  return texto.length > 500 ? texto.slice(0, 497) + "..." : texto;
+}
+
+// Valida sintaxe básica de endereço de e-mail único
 function validarEmail(email) {
   if (!email) return false;
   return /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]{2,}$/.test(String(email).trim());
+}
+
+// Valida e normaliza lista de e-mails separados por vírgula ou ponto e vírgula
+function normalizarListaEmails(lista) {
+  if (!lista) return "";
+  const partes = String(lista)
+    .split(/[,;]+/)
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  if (partes.length === 0) return "";
+  if (!partes.every(validarEmail)) return "";
+  return partes.join(", ");
 }
 
 // Gera identificador único de protocolo (ex.: AC-20260405-180118-A7K2)
